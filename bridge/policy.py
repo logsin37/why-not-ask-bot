@@ -9,6 +9,7 @@ import httpx
 from pydantic import Field, ValidationError
 
 from .config import private_directories
+from .platform_paths import DEFAULT_HOME
 from .domain import (
     TARGET_INTENTS, Account, Grant, InboundMessage, Intent, Key, McpResource,
     PathResource, Role, RoleBinding, SkillResource, StrictModel, ToolResource,
@@ -195,17 +196,17 @@ class Classifier:
 
 def make_permissions(account: Account, decision: Decision | ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
-                     config_file: Path | None = None) -> list[dict]:
+                     app_home: Path = DEFAULT_HOME, config_file: Path | None = None) -> list[dict]:
     rules = []
 
     def add(action: str, resource: str, effect: str = "allow"):
         rules.append({"action": action, "resource": resource, "effect": effect})
 
     def path_rules(action: str, path: Path, effect: str = "allow"):
-        for resource in (str(path), str(path) + "/*"):
+        for resource in (path.as_posix(), path.as_posix().rstrip("/") + "/*"):
             add(action, resource, effect)
         if path != directory and path.is_relative_to(directory):
-            relative = str(path.relative_to(directory))
+            relative = path.relative_to(directory).as_posix()
             add(action, relative, effect)
             add(action, relative + "/*", effect)
 
@@ -213,12 +214,14 @@ def make_permissions(account: Account, decision: Decision | ResourceDecision, di
         path_rules("external_directory", path)
         if not path.is_dir():
             # OpenCode checks the containing directory before the individual file.
-            add("external_directory", str(path.parent) + "/*")
+            add("external_directory", path.parent.as_posix().rstrip("/") + "/*")
 
     add("*", "*", "deny")
     # OpenCode passes location-relative paths for native reads within the workspace.
     add("read", "*")
     add("read", "/*", "deny")
+    if directory.drive:
+        add("read", "?:*", "deny")  # Drive-qualified paths are not location-relative.
     add("read", "..", "deny")
     add("read", "../*", "deny")
     if isinstance(decision, ResourceDecision):
@@ -242,12 +245,11 @@ def make_permissions(account: Account, decision: Decision | ResourceDecision, di
                 add(resource.action, resource.pattern)
             elif isinstance(resource, McpResource):
                 add(resource.action, "*")
-        docs = Path.home().resolve() / "wnab-data"
-        for path in private_directories(data_root or docs, docs):
-            for action in ("read", "edit", "apply_patch", "external_directory"):
-                path_rules(action, path, "deny")
     else:
         add_legacy_permissions(account, decision, add, path_rules, allow_external)
+    for path in private_directories(data_root or app_home, app_home):
+        for action in ("read", "edit", "apply_patch", "external_directory"):
+            path_rules(action, path, "deny")
     path_rules("read", directory)
     for path in (artifacts, temporary):
         path_rules("edit", path)

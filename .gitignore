@@ -5,6 +5,7 @@
 /config/accounts.yaml
 /config/accounts.yml
 /build/
+/dist/
 *.egg-info/
 __pycache__/
 .pytest_cache/

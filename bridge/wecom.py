@@ -204,6 +204,16 @@ class WeCom:
         session = self._session
         return bool(self._running and session and self._live(session))
 
+    async def check_connection(self) -> bool:
+        """Authenticate once without enabling message handling or reconnects."""
+        session = _Session(self._new_client())
+        self._bind(session)
+        try:
+            await self._authenticate(session)
+            return session.authenticated and not session.finished.is_set()
+        finally:
+            await self._teardown(session)
+
     async def run(self) -> None:
         """建立并保持长连接，断线或认证失败时只对本账号退避重连，直到任务被取消。"""
         if self._running:

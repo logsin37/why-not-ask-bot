@@ -81,6 +81,14 @@ class OpenCode:
         self._bindings: dict[str, dict] = {}
         self._prepared: dict[str, tuple[dict, list[dict]]] = {}
 
+    async def inspect(self):
+        async with asyncio.timeout(15):
+            info = await self._request("get", "/api/info")
+            if not isinstance(info, dict) or not re.match(r"^2\.", str(info.get("version", ""))):
+                raise OpenCodeError("需要可连接的 OpenCode V2 服务")
+            models = _data(await self._request("get", "/api/model"), list)
+        return info["version"], models
+
     async def _request(self, method: str, path: str, body: dict | None = None):
         if self.client is not None:
             try:

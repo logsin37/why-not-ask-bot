@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "why-not-ask-bot"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27,<1",
     "pydantic>=2.8,<3",
     "ruamel.yaml>=0.19.1,<0.20",
     "wecom-aibot-python-sdk==1.0.2",
+    "aiohttp>=3.14.5,<4",
+    "pywin32>=312; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +23,9 @@ why-not-ask-bot = "bridge.main:main"
 
 [tool.setuptools.packages.find]
 include = ["bridge*"]
+
+[tool.setuptools.package-data]
+bridge = ["web/*"]
 
 [tool.pytest.ini_options]
 timeout = 60

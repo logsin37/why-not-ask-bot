@@ -166,7 +166,7 @@ class Bridge:
             if path and Path(path).resolve() != Path(path):
                 raise ValueError("委托资源路径已变更")
         permissions = make_permissions(account, decision, directory, artifacts, temporary,
-                                       data_root=self.root, config_file=self.config.source_path)
+                                       data_root=self.root, app_home=self.config.home, config_file=self.config.source_path)
         payload = {"id": task_id, "account": account.id, "chat_type": message.chat_type,
                    "sender": message.sender_id, "scope": decision.model_dump(), "resources": resources,
                    "artifacts": str(artifacts), "temporary": str(temporary), "previous_task": task["parent_id"],

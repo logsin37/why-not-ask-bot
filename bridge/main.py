@@ -1,12 +1,11 @@
 import argparse
 import asyncio
-import fcntl
 import json
 import logging
 import os
 import signal
 import sqlite3
-from contextlib import contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
 import httpx
@@ -15,6 +14,7 @@ from pydantic import ValidationError
 from .config import load_config
 from .domain import TARGET_INTENTS, Account, Grant, InboundMessage, RoleBinding
 from .opencode import OpenCode
+from .platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
 from .policy import Classifier
 from .service import Bridge
 from .store import Store
@@ -24,21 +24,15 @@ log = logging.getLogger(__name__)
 
 
 def state_directory(root: Path) -> Path:
-    state = root / "state"
-    if state.resolve() != state:
-        raise ValueError("状态目录不得使用符号链接")
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
-        raise ValueError(f"状态目录必须由当前用户所有且不可被其他用户访问：{state}")
-    return state
+    return private_directory(private_directory(root) / "state")
 
 
 @contextmanager
 def state_lock(root):
     state = state_directory(root)
-    with (state / "bridge.lock").open("a") as lock:
+    with ExitStack() as stack:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.enter_context(directory_lock(state))
         except BlockingIOError as error:
             raise ValueError("已有桥接进程使用该状态目录") from error
         yield state
@@ -57,7 +51,7 @@ def manage_access(config, args) -> None:
     if args.access_set:
         grant = access_assignment(account, change[3])
 
-    store = Store(state_directory(config.root) / "bridge.sqlite")
+    store = Store(state_directory(config.home) / "bridge.sqlite")
     try:
         store.register([account], recover=False)
         if args.access_list:
@@ -110,7 +104,10 @@ def shutdown_event() -> asyncio.Event:
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stopping.set)
+        if os.name == "nt":
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stopping.set))
+        else:
+            loop.add_signal_handler(sig, stopping.set)
     return stopping
 
 
@@ -135,26 +132,39 @@ async def discover(account: Account, secret: str):
         connection.cancel()
 
 
-async def run(config, store, key, secrets):
-    stopping = shutdown_event()
-    async with httpx.AsyncClient(base_url=config.classifier.base_url.rstrip("/") + "/",
-                                 headers={"Authorization": f"Bearer {key}"},
-                                 timeout=config.classifier.timeout, follow_redirects=False,
-                                 trust_env=False) as client:
+def classifier_client(config, key):
+    return httpx.AsyncClient(base_url=config.classifier.base_url.rstrip("/") + "/",
+                             headers={"Authorization": f"Bearer {key}"}, timeout=config.classifier.timeout,
+                             follow_redirects=False, trust_env=False)
+
+
+def opencode_client(config):
+    secret_names = {account.secret_env_name.upper() for account in config.accounts if account.secret_env_name}
+    secret_names.add(config.classifier.key_env.upper())
+    cli_env = {name: value for name, value in os.environ.items() if name.upper() not in secret_names}
+    return OpenCode(cli=config.opencode.cli, timeout=config.opencode.timeout, cli_env=cli_env)
+
+
+@asynccontextmanager
+async def bridge_runtime(config, store, key, secrets):
+    async with classifier_client(config, key) as client:
         classifier = Classifier(client, config.classifier.model, timeout=config.classifier.timeout, store=store)
-        secret_names = {account.secret_env_name for account in config.accounts if account.secret_env_name}
-        secret_names.add(config.classifier.key_env)
-        cli_env = {name: value for name, value in os.environ.items() if name not in secret_names}
-        opencode = OpenCode(cli=config.opencode.cli, timeout=config.opencode.timeout, cli_env=cli_env)
-        bridge = Bridge(config, store, classifier, opencode)
+        bridge = Bridge(config, store, classifier, opencode_client(config))
         channels = {account.id: WeCom(account, secrets[account.id], bridge.receive)
                     for account in bridge.accounts.values()}
+        yield bridge, channels
+
+
+async def run(config, store, key, secrets):
+    stopping = shutdown_event()
+    async with bridge_runtime(config, store, key, secrets) as (bridge, channels):
         await bridge.run(channels, stopping)
 
 
 def main():
     parser = argparse.ArgumentParser(description="企微多账号 OpenCode 桥接")
-    parser.add_argument("--config", type=Path, help="配置文件，默认使用 ~/why-not-ask-bot/config/accounts.yaml")
+    parser.add_argument("--home", help=f"应用目录，优先于 {HOME_ENV}，默认 ~/.wnab")
+    parser.add_argument("--config", type=Path, help="配置文件，默认使用应用目录下的 config/accounts.yaml")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-config", action="store_true", help="仅校验配置，不要求环境变量或建立连接")
     mode.add_argument("--discover", metavar="ACCOUNT_ID", help="连接指定企微 Bot，只显示测试消息的用户和群 ID")
@@ -166,11 +176,10 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     os.umask(0o077)
     try:
-        default = Path.home() / "why-not-ask-bot/config/accounts.yaml"
-        legacy = Path.home() / "wnab-data/config/accounts.toml"
-        path = args.config or (legacy if not default.exists() and legacy.exists() else default)
+        home = resolve_home(args.home)
+        path = args.config or home / "config" / "accounts.yaml"
         manage = args.access_list is not None or args.access_set is not None or args.access_clear is not None
-        config = load_config(path.expanduser(), connection_only=manage or args.discover is not None)
+        config = load_config(path.expanduser(), home=home, connection_only=manage or args.discover is not None)
         if manage:
             manage_access(config, args)
             return 0
@@ -183,14 +192,14 @@ def main():
             if account is None:
                 raise ValueError("--discover 需要填写 accounts 中的 id，例如 wecom-a")
             secret = account.read_bot_secret()
-            with state_lock(config.root):
+            with state_lock(config.home):
                 asyncio.run(discover(account, secret))
             return 0
         if not enabled:
             raise ValueError("没有启用的账号；请检查配置")
         key = config.classifier.read_api_key()
         secrets = {account.id: account.read_bot_secret() for account in enabled}
-        with state_lock(config.root) as state:
+        with state_lock(config.home) as state:
             store = Store(state / "bridge.sqlite")
             try:
                 store.register(config.accounts)

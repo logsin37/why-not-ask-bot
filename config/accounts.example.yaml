@@ -1,7 +1,7 @@
 # 复制成 config/accounts.yaml，填真实凭据。Git 会忽略 accounts.yaml。
 # 缩进用两个空格。ID、路径和密钥用引号包起来，true / false 不加引号。
 
-data_root: "~/wnab-data" # SQLite、任务工作目录和产物的位置。
+# data_root: "~/bot-workspace" # 会话工作目录和产物；省略时跟随应用 home。
 parallel_tasks: 4 # 同时运行的任务数。同一会话仍按顺序执行。
 
 classifier:
@@ -36,10 +36,11 @@ accounts:
           description: "精确计算和单位转换"
           skill: "calculator" # OpenCode 登记的 Skill ID。
           path: "~/.agents/skills/calculator" # 该 Skill 对应的本机目录。
-        wnab-data-files:
+        workspace-files:
           kind: "path"
-          description: "读取和写入 Personal workspace 项目资料，桥接私有目录除外"
-          path: "~/wnab-data"
+          description: "读取和写入任务资料，桥接私有目录除外"
+          # 用此资源时，路径须位于 data_root 下，或等于 data_root。
+          path: "~/.wnab"
           modes: ["read", "write"]
         project-code-files:
           kind: "path"
@@ -54,13 +55,13 @@ accounts:
         system-temp-files:
           kind: "path"
           description: "读取和写入系统临时文件"
-          path: "/tmp"
+          path: "@system-temp" # Linux/macOS 为 /tmp；Windows 为 Python 识别的系统临时目录。
           modes: ["read", "write"]
         repo-files:
           kind: "path"
           description: "读取示例仓库里的代码和文档"
           path: "~/code/projects/sample-repo" # 换成实际仓库路径，也可登记下面的根目录或其子路径。
-          modes: ["read"] # ~/wnab-data、~/code/projects 和 /tmp 可读写；~/.agents 只能读。
+          modes: ["read"] # data_root、~/code/projects 和系统临时目录可读写；~/.agents 只能读。
         repo-switch:
           kind: "tool"
           description: "在示例仓库切换到已有的本地 test 分支"

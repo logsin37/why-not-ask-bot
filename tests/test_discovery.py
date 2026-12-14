@@ -71,7 +71,7 @@ def test_discovery_cli_needs_only_selected_bot_secret_and_leaves_no_database(tmp
     def unexpected(*args, **kwargs):
         raise AssertionError("识别模式不应创建任务库、分类器或 OpenCode 客户端")
 
-    monkeypatch.setattr("sys.argv", ["bridge", "--config", str(config), "--discover", "demo"])
+    monkeypatch.setattr("sys.argv", ["bridge", "--home", str(tmp_path / "app"), "--config", str(config), "--discover", "demo"])
     monkeypatch.setattr(main.os, "umask", lambda mask: None)
     monkeypatch.setenv("BOT_SECRET", "fake-bot-secret")
     monkeypatch.setattr(main, "discover", discover)
@@ -80,4 +80,4 @@ def test_discovery_cli_needs_only_selected_bot_secret_and_leaves_no_database(tmp
     monkeypatch.setattr(main, "OpenCode", unexpected)
     assert main.main() == 0
     assert calls == [("demo", "fake-bot-secret")]
-    assert not list(root.rglob("*.sqlite"))
+    assert not list(tmp_path.rglob("*.sqlite"))

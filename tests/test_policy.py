@@ -146,7 +146,7 @@ def test_permission_rules_open_only_current_targets_and_artifacts(account, tmp_p
     assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
     assert {"action": "read", "resource": "/code/repo/*", "effect": "allow"} in rules
     writes = {rule["resource"] for rule in rules if rule["action"] == "edit" and rule["effect"] == "allow"}
-    assert str(artifacts) + "/*" in writes and str(temporary) + "/*" in writes
+    assert artifacts.as_posix() + "/*" in writes and temporary.as_posix() + "/*" in writes
     assert not any(resource.startswith("/code/repo") for resource in writes)
 
 

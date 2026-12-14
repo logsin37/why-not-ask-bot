@@ -1,0 +1,18 @@
+:root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 56rem; margin: 3rem auto; padding: 0 1rem 3rem; }
+header { border-bottom: 2px solid #4986f0; margin-bottom: 1.5rem; }
+h1 { margin: 0; font-size: 2.4rem; }
+h2 { font-size: 1.14rem; margin: 0 0 1rem; }
+section { border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); border-radius: .65rem; padding: 1rem; margin: 1rem 0; }
+.fields { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); margin-bottom: 1rem; }
+label { display: grid; gap: .4rem; }
+input, select, button { font: inherit; padding: .48rem .65rem; border: 1px solid GrayText; border-radius: .35rem; min-width: 0; }
+.actions { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; }
+.check { display: inline-flex; align-items: center; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+.primary { color: white; background: #245ac0; border-color: #245ac0; }
+#notice { padding: .7rem 0; min-height: 1.4rem; border-bottom: 1px solid GrayText; }
+[data-error="true"] { color: #c34f4f; }
+#file { overflow-wrap: anywhere; font-size: .88rem; }
