@@ -1,0 +1,160 @@
+# Why Not Ask Bot
+
+Personal workspace 的工作站桥接器。让同事在企业微信里给机器人发文本委托，由桥接器审核，再交给本机 OpenCode V2 的 `build` 执行，结果回到原会话。
+
+[项目与架构](#一项目与架构) · [AI 配置与运维指南](#二ai-配置与运维指南)
+
+## 一、项目与架构
+
+### 能做什么
+
+- 支持企微私聊和群聊 `@`，通过官方 SDK 建立长连接，工作站无需暴露公网回调端口。一套后台可管理多个独立 Bot 账号，每个 Bot 使用自己的凭据、资源、角色和会话；飞书、钉钉暂未接入。
+- 复用已运行的 OpenCode 服务、模型、工具、Skill 和 MCP。桥接器只给自己管理的 `sessionID` 下发权限，个人 OpenCode 会话继续使用原权限。可在 OpenCode Web 查看机器人会话记录；桥接运行任务时，避免在同一机器人会话同时发消息。
+- 收到任务编号后，可以查询状态和结果、请求取消，或基于先前任务继续委托。工作站上可用 systemd 用户服务常驻。
+
+### 一条委托怎么走
+
+```mermaid
+flowchart LR
+    W[企微私聊或群聊] -->|文本长连接| I[桥接器：校验账号、会话和任务归属]
+    I -->|本轮委托与角色可用资源| C[DeepSeek 或兼容分类接口]
+    C -->|资源 ID 和复杂度| B[桥接器：校验权限并排队]
+    B -->|本轮规则与委托| O[本机 OpenCode V2 build]
+    O -->|执行状态和结果| B
+    I --- S[(SQLite)]
+    B --- S
+    B -->|受理编号与结果| W
+```
+
+1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 先检查来源和当前会话权限，再让分类模型识别整条委托所需的资源。分类失败、资源不明或超出角色授权时拒绝。常规与复杂委托可使用不同的 OpenCode 执行模型，和审核模型分别配置。
+2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。同会话顺序执行；获准使用的文件路径或指定了 `workdir` 的 Shell 目录重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发前复核权限和资源快照；复用会话时还会核对已提交的历史任务权限。
+3. **记录和回传。** SQLite 分开记录任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
+
+默认状态库是 `~/wnab-data/state/bridge.sqlite`，会话工作目录位于 `~/wnab-data/conversations/`，每轮有独立的 `artifacts/` 和 `tmp/`。
+
+### RBAC：资源 → 角色 → 会话
+
+| 资源 `kind` | 配置 | 示例 |
+| --- | --- | --- |
+| `tool` | `action`、`pattern`；Shell 可加 `workdir` | Shell 精确匹配 `git switch test` |
+| `skill` | OpenCode 的 `skill` ID 和本机 `path` | 加载 `calculator` 的说明 |
+| `path` | `path`、`modes` | `read` 读仓库；`write` 允许原生工具修改文件 |
+| `mcp` | 具体工具的 `action` | `ticket-mcp_get_ticket` |
+
+每项资源写清 `description`，供审核模型匹配用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续审核、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
+
+`resources: []` 可用于问答和整理会话文本。需要「切到 `test` 后读代码」时，同时授予切分支的 Shell 资源和仓库的 `path` 读取资源。OpenCode 的命令规则与目录规则分别检查，`workdir` 增加外部目录权限并提示模型使用该目录，不能将一条命令硬性绑定到该目录。
+
+**权限边界：** RBAC 文件资源可读取 `~/wnab-data/`、`~/code/projects/`、`~/.agents/` 和 `/tmp/`，按资源配置授权，其中 `~/.agents/` 只读。桥接配置、状态库和其他会话目录不会随整目录授权开放，当前会话和本轮产物目录有自己的规则。`read`、`edit`、`write` 和 `patch` 由路径规则控制；`glob`、`grep` 按查询式检查，无法逐文件应用排除规则，当前不开放。Shell、Skill 脚本和 MCP 仍以各自的进程或上游身份运行；Code Mode 可直接发送 HTTP 请求，内置工具权限不是操作系统沙箱。
+
+### 快速开始
+
+需要 Linux、Python 3.11+、同一 Linux 用户可访问的 OpenCode V2 服务、企微智能机器人长连接凭据，以及支持 Chat Completions JSON 输出的分类接口。在仓库根目录运行：
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+test -e config/accounts.yaml || install -m 600 config/accounts.example.yaml config/accounts.yaml
+```
+
+按[配置样例](config/accounts.example.yaml)填写 `classifier`、`opencode` 和 `accounts`。首次试跑可沿用样例的空资源 `chat` 角色，填好一个 Bot 的 `bot_id` 和 `secret` 后将它设为 `enabled: true`。详细字段见下方的[配置与授权步骤](#2-配置与授权)。
+
+```sh
+.venv/bin/why-not-ask-bot --config config/accounts.yaml --check-config
+opencode api get /api/info
+.venv/bin/why-not-ask-bot --config config/accounts.yaml
+```
+
+看到 `wecom 已认证 account=<账号 ID>` 后，私聊发「请用一句话介绍你自己」，或在群里 `@` 机器人发同样的消息。先收到受理编号，再收到完成回复，才算端到端验证通过。前台运行时用 `Ctrl+C` 停止；长期运行按下方 [systemd 步骤](#3-启动与验证)部署。
+
+| 企微命令 | 用途 |
+| --- | --- |
+| `/任务 <编号>` | 查询任务状态、投递状态以及可用结果 |
+| `/结果 <编号>` | 重新查看已有结果 |
+| `/取消 <编号>` | 取消排队任务或请求中断正在执行的任务 |
+| `/继续 <编号> <新要求>` | 参考旧任务发起新委托，新要求会重新审核 |
+
+上述命令须在原会话内由发起人或账号配置的 `task_delegates` 使用。企微文本引用可提供上下文，查询和续接使用任务编号。
+
+### 仓库结构与测试
+
+| 路径 | 内容 |
+| --- | --- |
+| [`bridge/wecom.py`](bridge/wecom.py) | 企微长连接、回调身份检查、回复和主动推送 |
+| [`bridge/config.py`](bridge/config.py)、[`bridge/policy.py`](bridge/policy.py) | 配置校验、RBAC、分类与 OpenCode 规则编译 |
+| [`bridge/service.py`](bridge/service.py)、[`bridge/store.py`](bridge/store.py) | 任务队列、授权复查、状态和消息投递 |
+| [`bridge/opencode.py`](bridge/opencode.py) | OpenCode V2 会话、提交、中断与结果获取 |
+| [`config/accounts.example.yaml`](config/accounts.example.yaml) | 带注释的可提交配置样例 |
+| [`deploy/why-not-ask-bot.service`](deploy/why-not-ask-bot.service) | systemd 用户服务参考单元 |
+
+```sh
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/pytest -q
+```
+
+自动化测试覆盖策略、账号隔离、任务状态、企微适配和 ID 识别。测试通过与真实企微收发验证是两个独立结果。
+
+## 二、AI 配置与运维指南
+
+本节供在目标工作站上协助用户安装、填写配置或启动桥接器的 AI 使用。以当前仓库的 [YAML 样例](config/accounts.example.yaml)、[配置校验](bridge/config.py) 和 [CLI 入口](bridge/main.py) 为准。
+
+### 1. 先确认当前环境
+
+- 从仓库根目录开始，确认 `.venv` 和 `config/accounts.yaml` 是否已存在。已有配置时只编辑用户要求的字段，保留账号 ID、凭据、资源、角色和绑定；新部署时才从样例复制。CLI 无参数时读取 `~/why-not-ask-bot/config/accounts.yaml`，也兼容旧 TOML；在自定义目录部署时显式传入 `--config`。
+- 以实际运行桥接器的 Linux 用户检查 `opencode api get /api/info`。核对 `command -v opencode` 和用户已有的执行模型。若 OpenCode 不可用，先定位服务、PATH 或认证问题，复用原有服务。
+- 确认用户要接入的 Bot、分类接口和授权目标。凭据可以由用户在本机文件填写，或由已经配置的环境变量读取；检查时只输出是否已配置。真实配置应保持 `600`，避免将其内容、凭据或连接令牌输出到日志、对话和提交中。
+
+### 2. 配置与授权
+
+| 选项 | 填写方法 |
+| --- | --- |
+| `classifier.base_url` | 填 Chat Completions 的基础地址，保留服务需要的 `/v1` 等前缀，程序会追加 `/chat/completions`。支持 HTTP 和 HTTPS；HTTP 会明文传输密钥和请求。 |
+| `classifier.model`、`api_key` | 填网关支持的审核模型 ID；非空 `api_key` 优先，否则读取 `key_env` 指定的变量。 |
+| `opencode.cli`、`default_model`、`complex_model` | 填本机 CLI 名称或绝对路径，以及该 OpenCode 服务实际可用的 `provider/model[#variant]`。 |
+| `accounts[].id`、`channel`、`bot_id` | `id` 是桥接器内部稳定 ID；`channel` 填 `wecom`；`bot_id` 填企微智能机器人长连接页面的 BotID。只换同一个 Bot 的 Secret 时保留 `id`；接入不同 Bot 时使用新 `id`。 |
+| `accounts[].secret`、`enabled` | 本地 `secret` 优先。需要从环境读取时将其设为 `null`，并写 `secret_env: "env:WECOM_BOT_A_SECRET"`。旧格式的 `secret_env` 会在同名变量存在时取其值，否则按明文使用。配置齐备后再设 `enabled: true`。 |
+| `mention_prefix`、`task_delegates` | 都可省略。Bot 显示名含空格时填写 `@完整显示名`；代管任务只填用户明确授权的 `userid`。 |
+| `data_root`、`parallel_tasks` | 通常保留 `~/wnab-data` 和样例并发数。RBAC 的 `data_root` 可以是 `~/wnab-data` 或其子目录，也可以是 `/tmp` 下的专用目录。已有部署使用现有数据目录以保留任务和会话。 |
+
+**按用户的用途填权限：**
+
+1. 在目标 Bot 的 `access.resources` 定义工具、Skill、路径或 MCP，写明 `description`。Skill 要核对 OpenCode 登记的 Skill ID 和本机目录；其脚本需要的命令、文件或 MCP 能力另行定义。Shell 的 `pattern` 匹配命令，`websearch` 匹配搜索词，`webfetch` 匹配 URL，`subagent` 匹配代理 ID，`generate_image` 匹配模型。`execute`、`question` 和 `browser` 使用 `*`；`question` 的交互表单目前不经企微转发，`browser` 需要连接 OpenCode Desktop。MCP 用 OpenCode 的具体 `<server>_<tool>` 动作名。
+2. 在 `access.roles.<角色名>.resources` 引用上一步的资源 ID。首次连通测试可留空。授予 Shell 时按用户需要选择命令级匹配；`shell` 的 `*` 或 `execute` 的 `*` 应作为明确的授权选择，尤其是放入默认角色时。
+3. 按用户指定设置默认、私聊或群角色。临时调整单个已知会话时优先用 SQLite CLI，不必改 YAML。资源改名时同步检查角色引用；已持久化的任务还带旧资源快照，改名或改定义可能使旧任务无法通过复核。旧权限格式仍兼容，迁移到 `access` 时要重新绑定旧的 SQLite 权限例外。
+
+未知会话 ID 时，从仓库目录执行 `.venv/bin/why-not-ask-bot --config config/accounts.yaml --discover wecom-a`（换成实际账号 ID）。一个 Bot 同时只允许一条长连接：如果该 Bot 已在运行，先征得用户同意暂停现有服务。认证后请用户私聊发送「识别ID」，或在目标群 `@` 机器人发送「识别ID」。识别模式只在终端显示 ID，不使用分类接口、不派发任务，也不会自动授权。用 `Ctrl+C` 退出后恢复原服务。
+
+```sh
+# 把 wecom-a、ID 和角色名换成实际值；若使用其他配置文件，加上 --config <路径>。
+.venv/bin/why-not-ask-bot --access-list wecom-a
+.venv/bin/why-not-ask-bot --access-set wecom-a direct '实际 userid' repo-investigation
+.venv/bin/why-not-ask-bot --access-set wecom-a group '实际 chatid' deny
+.venv/bin/why-not-ask-bot --access-clear wecom-a group '实际 chatid'
+```
+
+### 3. 启动与验证
+
+1. **预检。** 在仓库根目录执行 `.venv/bin/why-not-ask-bot --config config/accounts.yaml --check-config` 和 `opencode api get /api/info`。配置校验不连企微或审核网关；它的通过不代表凭据能成功认证。检查有无现存桥接进程；若已有 systemd 服务，沿用该服务。
+2. **选择运行方式。** 短时间调试用前台命令。长期运行采用 systemd 用户服务；切换前等当前任务结束并停止原前台实例，避免重复连接和状态目录锁冲突。首次部署时，将[参考 unit](deploy/why-not-ask-bot.service)复制到用户服务目录，按实际仓库路径、运行用户和 OpenCode 可执行文件，调整本地副本的 `WorkingDirectory`、`HOME`、`PATH` 和命令路径；使用非默认配置时，在 `ExecStartPre` 的配置检查和 `ExecStart` 中都传入同一个 `--config`。凭据走环境变量时，确保服务管理器能提供这些变量，终端里单独 `export` 不会自动传给用户服务。
+
+   ```sh
+   mkdir -p ~/.config/systemd/user
+   test -e ~/.config/systemd/user/why-not-ask-bot.service || install -m 644 deploy/why-not-ask-bot.service ~/.config/systemd/user/why-not-ask-bot.service
+   # 核对并按需修改上面的本地 unit，再运行以下命令。
+   systemd-analyze --user verify ~/.config/systemd/user/why-not-ask-bot.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now why-not-ask-bot.service
+   ```
+
+   需要开机后无人登录也能运行时，确认 `loginctl show-user "$(id -un)" -p Linger` 显示 `Linger=yes`；必要时由具备权限的操作者执行 `loginctl enable-linger "$(id -un)"`。OpenCode 自身也需要能在开机后启动。若非登录终端报用户总线不可用，确认用户运行时目录和总线实际存在，然后在该用户下设置 `export XDG_RUNTIME_DIR="/run/user/$(id -u)"` 再试 `systemctl --user`。
+
+3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行；从 journal 确认各目标 Bot 出现 `wecom 已认证 account=…`。最后请用户从授权会话发文本，核对受理编号和结果。如果只验证到服务启动或企微认证，明确说明还没验证到哪一步。
+
+   ```sh
+   journalctl --user -u why-not-ask-bot -n 60 --no-pager
+   journalctl --user -u why-not-ask-bot -f
+   systemctl --user restart why-not-ask-bot
+   systemctl --user stop why-not-ask-bot
+   ```
+
+配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。企微已认证但返回「委托未通过审核」时，核对分类接口和模型，检查当前会话角色及本轮所需资源，再按用户授权处理。

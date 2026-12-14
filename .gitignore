@@ -1,0 +1,11 @@
+/.venv/
+/.env
+/.env.local
+/config/accounts.toml
+/config/accounts.yaml
+/config/accounts.yml
+/build/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+*.sqlite*

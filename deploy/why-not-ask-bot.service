@@ -1,0 +1,20 @@
+[Unit]
+Description=WeCom Bot Bridge
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/why-not-ask-bot
+Environment=HOME=/home/user
+Environment=PATH=/home/user/.opencode/bin:/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+ExecStartPre=/home/user/why-not-ask-bot/.venv/bin/why-not-ask-bot --check-config
+ExecStartPre=/home/user/.opencode/bin/opencode api get /api/info
+ExecStart=/home/user/why-not-ask-bot/.venv/bin/why-not-ask-bot
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=45s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

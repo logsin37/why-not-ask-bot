@@ -1,0 +1,141 @@
+# 复制成 config/accounts.yaml，填真实凭据。Git 会忽略 accounts.yaml。
+# 缩进用两个空格。ID、路径和密钥用引号包起来，true / false 不加引号。
+
+data_root: "~/wnab-data" # SQLite、任务工作目录和产物的位置。
+parallel_tasks: 4 # 同时运行的任务数。同一会话仍按顺序执行。
+
+classifier:
+  base_url: "https://api.deepseek.com" # API 基础地址。程序追加 /chat/completions。
+  model: "deepseek-flash" # 使用该 API 支持的模型 ID。
+  api_key: "" # 在本地配置填 SK。
+  key_env: "DEEPSEEK_API_KEY" # api_key 留空时从同名环境变量读。
+  timeout: 20 # 单次准入审核的超时秒数。
+
+opencode:
+  cli: "opencode" # 可执行文件名或绝对路径。
+  default_model: "provider/model" # 常规任务用已配置的模型。
+  complex_model: "provider/complex-model" # 复杂任务用的模型。
+  timeout: 900 # OpenCode 等待上限，单位为秒。
+
+accounts:
+  - id: "wecom-a" # 桥接内部的账号 ID，换 BotID 时另取一个 ID。
+    channel: "wecom"
+    bot_id: "replace-with-first-bot-id"
+    secret: null # 在本地改成带引号的企微 Bot Secret。
+    # secret_env: "env:WECOM_BOT_A_SECRET" # 可选。填了 secret 就优先使用 secret。
+    enabled: false # 填好真实 BotID 和 Secret 后设为 true。
+    external_tenant: null # 可选的企业备注。
+    mention_prefix: null # 可选。显示名带空格时填完整前缀，例如 "@协作 助手"。
+    task_delegates: [] # 可选。允许代查、续接或取消原会话他人任务的 userid。
+
+    access:
+      # 1. 定义资源。下面的名字（calculator、repo-files、repo-switch 等）可以自定义。
+      resources:
+        calculator:
+          kind: "skill"
+          description: "精确计算和单位转换"
+          skill: "calculator" # OpenCode 登记的 Skill ID。
+          path: "~/.agents/skills/calculator" # 该 Skill 对应的本机目录。
+        wnab-data-files:
+          kind: "path"
+          description: "读取和写入 Personal workspace 项目资料，桥接私有目录除外"
+          path: "~/wnab-data"
+          modes: ["read", "write"]
+        project-code-files:
+          kind: "path"
+          description: "读取和写入本机代码目录"
+          path: "~/code/projects"
+          modes: ["read", "write"]
+        agents-files:
+          kind: "path"
+          description: "只读查看 Agent 资料，加载 Skill 另需对应资源"
+          path: "~/.agents"
+          modes: ["read"]
+        system-temp-files:
+          kind: "path"
+          description: "读取和写入系统临时文件"
+          path: "/tmp"
+          modes: ["read", "write"]
+        repo-files:
+          kind: "path"
+          description: "读取示例仓库里的代码和文档"
+          path: "~/code/projects/sample-repo" # 换成实际仓库路径，也可登记下面的根目录或其子路径。
+          modes: ["read"] # ~/wnab-data、~/code/projects 和 /tmp 可读写；~/.agents 只能读。
+        repo-switch:
+          kind: "tool"
+          description: "在示例仓库切换到已有的本地 test 分支"
+          action: "shell" # 填 OpenCode 权限动作名。切分支由 Shell 资源授权。
+          pattern: "git switch test" # 精确匹配这个命令；要开放其他分支可再定义资源。
+          workdir: "~/code/projects/sample-repo" # 开放该外部目录并在提示词中指定工作目录。
+        shell-git-status:
+          kind: "tool"
+          description: "在已授权的仓库查看简洁的 Git 工作区状态"
+          action: "shell"
+          pattern: "git status --short"
+        websearch:
+          kind: "tool"
+          description: "使用 OpenCode 的搜索服务查询公开网页"
+          action: "websearch"
+          pattern: "*" # 匹配搜索词。
+        webfetch:
+          kind: "tool"
+          description: "按 HTTPS 地址读取网页内容"
+          action: "webfetch"
+          pattern: "https://*" # 匹配请求 URL，可收窄为特定网站。
+        subagent-explore:
+          kind: "tool"
+          description: "委派代码或文档调研给 explore 子代理"
+          action: "subagent"
+          pattern: "explore"
+        subagent-general:
+          kind: "tool"
+          description: "委派独立子任务给 general 子代理"
+          action: "subagent"
+          pattern: "general"
+        question:
+          kind: "tool"
+          description: "在支持交互表单的 OpenCode 客户端向操作者提问"
+          action: "question"
+          pattern: "*" # 企微桥接未转发表单。
+        execute:
+          kind: "tool"
+          description: "运行 Code Mode JavaScript；可组合工具调用并直接发送 HTTP 请求，授权范围很广"
+          action: "execute"
+          pattern: "*"
+        generate-image:
+          kind: "tool"
+          description: "调用 OpenCode 当前可用的图像模型生成或编辑图片"
+          action: "generate_image"
+          pattern: "*"
+        browser:
+          kind: "tool"
+          description: "操作连接到 OpenCode Desktop 的浏览器"
+          action: "browser"
+          pattern: "*"
+        # tickets:
+        #   kind: "mcp"
+        #   description: "查询测试环境的工单详情"
+        #   action: "ticket-mcp_get_ticket" # 已接入的 MCP 工具动作名 server_tool。
+
+      # 2. 让角色引用资源名。resources: [] 允许使用对话内容回答和整理。
+      roles:
+        chat:
+          resources: []
+        repo-investigation:
+          resources: ["repo-files", "repo-switch"] # 能切分支和读文件。原生文件编辑需另授 write。
+
+      # 3. 给默认、私聊或群聊分配角色。省略特例时使用 default_role。
+      default_role: "chat" # null 表示会话须显式分配角色。
+      direct_roles: {} # 示例 {"你的 userid": "repo-investigation"}。
+      group_roles: {} # 示例 {"目标群 chatid": "repo-investigation"}，该群成员共用此角色。
+      # 以上两处可用 null 显式禁用某个会话。SQLite 中的绑定优先。
+
+  - id: "wecom-b" # 第二个 Bot 有独立的资源、角色和会话授权。
+    channel: "wecom"
+    bot_id: "replace-with-second-bot-id"
+    secret: null
+    enabled: false
+    access:
+      roles:
+        chat: {resources: []}
+      default_role: "chat"
