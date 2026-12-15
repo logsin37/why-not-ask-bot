@@ -76,7 +76,7 @@ def test_discovery_cli_needs_only_selected_bot_secret_and_leaves_no_database(tmp
     monkeypatch.setenv("BOT_SECRET", "fake-bot-secret")
     monkeypatch.setattr(main, "discover", discover)
     monkeypatch.setattr(main, "Store", unexpected)
-    monkeypatch.setattr(main, "Classifier", unexpected)
+    monkeypatch.setattr(main, "Reviewer", unexpected)
     monkeypatch.setattr(main, "OpenCode", unexpected)
     assert main.main() == 0
     assert calls == [("demo", "fake-bot-secret")]

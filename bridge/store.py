@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS inbox (
     payload TEXT NOT NULL, received REAL NOT NULL, processed INTEGER NOT NULL DEFAULT 0,
     reason TEXT, UNIQUE(account_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS review_calls (
+    id INTEGER PRIMARY KEY, inbox_seq INTEGER REFERENCES inbox(seq),
+    model TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, request_options TEXT NOT NULL,
+    started REAL NOT NULL, elapsed_ms INTEGER, http_status INTEGER,
+    finish_reason TEXT, usage_json TEXT, reason_code TEXT, response_json TEXT,
+    outcome TEXT NOT NULL CHECK(outcome IN ('started', 'allow', 'block', 'error'))
+);
+CREATE INDEX IF NOT EXISTS review_calls_inbox ON review_calls(inbox_seq, id);
 CREATE TABLE IF NOT EXISTS chats (
     account_id TEXT NOT NULL REFERENCES accounts(id), chat_type TEXT NOT NULL,
     chat_id TEXT NOT NULL, chat_key TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL UNIQUE,
@@ -126,6 +134,23 @@ class Store:
     def pending_inbox(self, account_id: str):
         return self.db.execute("SELECT * FROM inbox WHERE account_id=? AND processed=0 ORDER BY seq LIMIT 100",
                                (account_id,)).fetchall()
+
+    def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict) -> int:
+        with self.db:
+            result = self.db.execute("""
+                INSERT INTO review_calls(inbox_seq,model,prompt_sha256,request_options,started,outcome)
+                VALUES (?,?,?,?,?,'started')
+            """, (inbox_seq, model, prompt_sha256, json.dumps(options), time.time()))
+        return result.lastrowid
+
+    def finish_review(self, call_id: int, outcome: str, reason_code: str, elapsed_ms: int,
+                      http_status: int | None, finish_reason: str | None, usage: dict | None, response_json: str | None):
+        with self.db:
+            self.db.execute("""
+                UPDATE review_calls SET outcome=?, reason_code=?, elapsed_ms=?, http_status=?,
+                    finish_reason=?, usage_json=?, response_json=? WHERE id=?
+            """, (outcome, reason_code, elapsed_ms, http_status, finish_reason,
+                  json.dumps(usage) if usage is not None else None, response_json, call_id))
 
     def _outbox(self, seq: int, kind: str, text: str, reply_ref: str | None = None, task_id: str | None = None):
         self.db.execute("INSERT INTO outbox(inbox_seq,kind,task_id,text,reply_ref) VALUES (?,?,?,?,?)",

@@ -3,14 +3,14 @@ import fnmatch
 import json
 from pathlib import Path, PurePath, PureWindowsPath
 
-import httpx
 import pytest
 from pydantic import ValidationError
 
 from bridge.config import Config, load_config
 from bridge.domain import InboundMessage, RoleBinding
 from bridge.platform_paths import SYSTEM_TEMP
-from bridge.policy import Classifier, ResourceDecision, make_permissions, permitted
+from bridge.policy import ResourceDecision, make_permissions, permitted
+from bridge.review import ReviewDecision
 from bridge.service import Bridge, write_paths
 from bridge.store import Store
 
@@ -175,33 +175,10 @@ def test_windows_drive_paths_are_denied_unless_in_the_session():
     assert read_effect("C:other/notes.txt") == "deny"
 
 
-def test_classifier_can_select_shell_without_legacy_intents():
-    account = sample_account()
-    account.access.direct_roles["person"] = "repo-investigation"
-    message = InboundMessage(account.id, "msg", "single", "person", "person", "切到 test 分支")
-
-    def classify(request):
-        payload = json.loads(request.content)
-        catalog = json.loads(payload["messages"][1]["content"])["resource_catalog"]
-        assert set(catalog) == {"repo-switch", "repo-files"}
-        assert catalog["repo-switch"]["action"] == "shell"
-        content = '{"resources":["repo-switch"],"reason_code":"classified"}'
-        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}]})
-
-    async def run():
-        async with httpx.AsyncClient(base_url="https://test.example", transport=httpx.MockTransport(classify)) as client:
-            decision = await Classifier(client, "test").classify(account, message, None)
-            assert isinstance(decision, ResourceDecision)
-            assert decision.resources == ["repo-switch"]
-            assert permitted(account, message, decision)
-
-    asyncio.run(run())
-
-
-def test_bridge_dispatches_only_resources_selected_for_the_turn(tmp_path):
-    class ClassifierStub:
-        async def classify(self, account, message, previous):
-            return ResourceDecision(resources=["repo-switch"], reason_code="classified")
+def test_bridge_dispatches_full_role_independently_of_message_text(tmp_path):
+    class AllowReviewer:
+        async def review(self, message, previous, *, inbox_seq):
+            return ReviewDecision(verdict="allow", reason_code="safe")
 
     class OpenCodeStub:
         async def prepare(self, session_id, directory, model, permissions, owner):
@@ -222,22 +199,28 @@ def test_bridge_dispatches_only_resources_selected_for_the_turn(tmp_path):
         opencode = OpenCodeStub()
         try:
             store.register([account])
-            bridge = Bridge(config, store, ClassifierStub(), opencode)
+            bridge = Bridge(config, store, AllowReviewer(), opencode)
             group = InboundMessage(account.id, "m1", "group", "team", "person", "切到 test 分支")
-            direct = InboundMessage(account.id, "m2", "single", "person", "person", "切到 test 分支")
+            direct = InboundMessage(account.id, "m2", "single", "person", "person", "你好")
             assert bridge.receive(group) and bridge.receive(direct)
             for row in store.pending_inbox(account.id):
                 await bridge.admit(account, row)
 
-            (task,) = store.runnable(account.id)
+            tasks = store.runnable(account.id)
+            assert {task["chat_type"] for task in tasks} == {"single", "group"}
+            group_task = next(task for task in tasks if task["chat_type"] == "group")
+            assert json.loads(group_task["decision"])["resources"] == account.access.roles[account.access.default_role].resources == []
+            task = next(task for task in tasks if task["chat_type"] == "single")
             assert task["chat_type"] == "single"
             await bridge.execute_task(account, task)
             assert store.state(task["id"]) == "succeeded"
-            assert set(opencode.prompt["resources"]) == {"repo-switch"}
+            assert set(opencode.prompt["resources"]) == {"repo-switch", "repo-files"}
             repo = account.access.resources["repo-files"].path
             allowed = {(rule["action"], rule["resource"]) for rule in opencode.permissions if rule["effect"] == "allow"}
             assert ("shell", "git switch test") in allowed
-            assert ("read", f"{repo}/*") not in allowed
+            assert ("read", f"{repo}/*") in allowed
+            assert ("skill", "calculator") not in allowed
+            assert {"action": "shell", "resource": "rm *", "effect": "deny"} in opencode.permissions
         finally:
             store.close()
 

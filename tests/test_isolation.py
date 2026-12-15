@@ -18,27 +18,16 @@ if str(ROOT) not in sys.path:
 
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, Grant, InboundMessage, NotSent
-from bridge.policy import Decision
+from bridge.review import ReviewDecision
 from bridge.service import Bridge
 from bridge.store import Store
 
-ANSWER = Decision(
-    intents=["answer"],
-    targets={"answer": ["conversation"]},
-    reason_code="classified",
-)
 SHARED_GROUP = "group-shared"
 
 
-class StaticClassifier:
-    """固定返回获准的问答决策，记录每次分类调用。"""
-
-    def __init__(self):
-        self.calls = []
-
-    async def classify(self, account, message, previous):
-        self.calls.append((account.id, message.message_id, message.text, previous))
-        return ANSWER
+class AllowReviewer:
+    async def review(self, message, previous, *, inbox_seq):
+        return ReviewDecision(verdict="allow", reason_code="safe")
 
 
 def make_account(name, *, role=None, groups=None, enabled=True):
@@ -67,7 +56,7 @@ def make_bridge(tmp_path, accounts, opencode=None):
     config = Config(data_root=str(tmp_path / "data"), accounts=accounts)
     store = Store(tmp_path / "bridge.sqlite")
     store.register(config.accounts)
-    return Bridge(config, store, StaticClassifier(), opencode)
+    return Bridge(config, store, AllowReviewer(), opencode)
 
 
 def message(account, message_id, text="整理一下", *, chat_id=SHARED_GROUP, chat_type="group"):
@@ -198,7 +187,7 @@ def test_role_grants_are_evaluated_per_account(tmp_path):
                 bridge,
                 beta,
                 message(beta, "shared-role"),
-                {"intent_denied", "identity_denied"},
+                {"identity_denied"},
             )
         finally:
             bridge.store.close()
@@ -219,7 +208,7 @@ def test_group_grants_are_evaluated_per_account(tmp_path):
                 bridge,
                 beta,
                 message(beta, "shared-group"),
-                {"identity_denied", "intent_denied"},
+                {"identity_denied"},
             )
 
             # beta 在自己获准的群里仍可独立工作。
@@ -227,6 +216,30 @@ def test_group_grants_are_evaluated_per_account(tmp_path):
                 bridge, beta, message(beta, "beta-own-group", chat_id="other-group")
             )
             assert reason(bridge.store, seq_beta_ok) == "accepted"
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("review", "expected"), [
+    (ReviewDecision(verdict="block", reason_code="credential_access"), "review_blocked"),
+    (None, "review_error"),
+])
+def test_review_block_and_error_do_not_create_tasks(tmp_path, review, expected):
+    class ReviewerStub:
+        async def review(self, message, previous, *, inbox_seq):
+            return review
+
+    async def scenario():
+        account = make_account("alpha")
+        bridge = make_bridge(tmp_path, [account])
+        bridge.reviewer = ReviewerStub()
+        try:
+            seq = await admit(bridge, account, message(account, "m1"))
+            assert reason(bridge.store, seq) == expected
+            assert not bridge.store.runnable(account.id)
+            assert bridge.store.next_delivery(account.id)["kind"] == "reply"
         finally:
             bridge.store.close()
 

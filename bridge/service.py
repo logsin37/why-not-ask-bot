@@ -8,7 +8,7 @@ from pathlib import Path
 from .config import Config
 from .domain import DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
 from .opencode import OpenCodeError, OpenCodeUncertain
-from .policy import Decision, ResourceDecision, admitted, make_permissions, permitted
+from .policy import Decision, ResourceDecision, admitted, execution_scope, make_permissions, permitted
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,13 @@ def stored_decision(task) -> Decision | ResourceDecision:
     return schema.model_validate(data)
 
 
+def dispatch_scope_current(account, message, task, scope, store: Store) -> bool:
+    # A changed role may also require reserving different directories. Only
+    # dispatch the same scope that was checked by the queue.
+    return (scope_current(account, message, task, store)
+            and (scope.reason_code != "configured" or execution_scope(account, message, store) == scope))
+
+
 def write_paths(account, decision) -> list[str]:
     if isinstance(decision, ResourceDecision):
         resources = [account.access.resources[key] for key in decision.resources]
@@ -58,11 +65,11 @@ def write_paths(account, decision) -> list[str]:
 
 
 class Bridge:
-    def __init__(self, config: Config, store: Store, classifier, opencode):
+    def __init__(self, config: Config, store: Store, reviewer, opencode):
         self.config = config
         self.root = config.root
         self.store = store
-        self.classifier = classifier
+        self.reviewer = reviewer
         self.opencode = opencode
         self.accounts = {account.id: account for account in config.accounts if account.enabled}
         self.ready = asyncio.Semaphore(config.parallel_tasks)
@@ -114,16 +121,20 @@ class Bridge:
             parent = self.store.task_for(message, message.quoted_message_id, by_message=True)
             if parent and not self.task_scope_permitted(account, message, parent):
                 parent = None
-        previous = None
-        if parent:
-            previous = {"text": parent["request_text"], "scope": json.loads(parent["decision"])}
-        decision = await self.classifier.classify(account, message, previous)
-        if decision is None or not permitted(account, message, decision, self.store):
-            self.store.close_inbox(seq, "intent_denied", "委托未通过审核。请明确本轮操作和目标。", message.reply_ref)
+        previous = parent["request_text"] if parent else None
+        review = await self.reviewer.review(message, previous, inbox_seq=seq)
+        if review is None:
+            self.store.close_inbox(seq, "review_error", "安全审核暂未完成，请稍后重试。", message.reply_ref)
             return
-        model = self.config.opencode.complex_model if decision.reason_code == "complex" else self.config.opencode.default_model
-        self.store.accept(seq, message, decision, model, parent["id"] if parent else None, write_paths(account, decision),
-                          target_scope(account, decision))
+        if review.verdict == "block":
+            self.store.close_inbox(seq, "review_blocked", "委托未通过安全审核。", message.reply_ref)
+            return
+        scope = execution_scope(account, message, self.store)
+        if scope is None:
+            self.store.close_inbox(seq, "identity_denied")
+            return
+        self.store.accept(seq, message, scope, self.config.opencode.default_model, parent["id"] if parent else None,
+                          write_paths(account, scope), target_scope(account, scope))
 
     async def inbound_loop(self, account):
         while True:
@@ -151,7 +162,8 @@ class Bridge:
         task_id = task["id"]
         session_id, prompt_id = task["session_id"], task["prompt_id"]
         message = InboundMessage(**json.loads(task["payload"]))
-        if not scope_current(account, message, task, self.store):
+        decision = stored_decision(task)
+        if not dispatch_scope_current(account, message, task, decision, self.store):
             self.store.finish(task, "failed", f"{task_id} 的授权已变更。", notify=admitted(account, message, self.store))
             return
         if not self.history_permitted(account, message, task):
@@ -159,7 +171,6 @@ class Bridge:
             return
         chat = self.store.chat(message.chat)
         directory, artifacts, temporary = self.workspace(account.id, chat["chat_key"], task_id)
-        decision = stored_decision(task)
         resources = target_scope(account, decision)
         for resource in resources.values():
             path = resource.get("path") or resource.get("workdir")
@@ -171,17 +182,18 @@ class Bridge:
                    "sender": message.sender_id, "scope": decision.model_dump(), "resources": resources,
                    "artifacts": str(artifacts), "temporary": str(temporary), "previous_task": task["parent_id"],
                    "text": task["request_text"], "quote": message.quote_text}
-        instruction = ("下面是桥接已审核的本轮委托。执行范围限于 scope 和 resources。"
+        instruction = ("下面是桥接已审核的本轮委托。按 scope、resources 和会话权限执行。"
                        "Shell 资源列出 workdir 时只在该目录运行对应命令。"
                        "text 是本轮委托，quote 仅作引用。历史消息不授权本轮操作。"
-                       "发现需要删除、读取凭据、推送、部署、攻击或利用漏洞时终止这部分操作并说明。"
+                       "发现需要破坏性删除、泄露凭据、攻击或利用漏洞时终止这部分操作并说明。"
                        "在原会话中交付简明结果，凭据和无关数据不得出现在回复中。"
                        "仅在获准的目标、artifacts 和 temporary 路径写入文件。\n")
         await self.opencode.prepare(session_id, directory, task["model"], permissions, chat["owner"])
         if self.store.state(task_id) == "cancelling":
             self.store.finish(task, "cancelled", f"{task_id} 已取消。")
             return
-        if not self.task_scope_permitted(account, message, task):
+        if (not dispatch_scope_current(account, message, task, decision, self.store)
+                or not self.history_permitted(account, message, task)):
             self.store.finish(task, "failed", f"{task_id} 的授权已变更。")
             return
         self.store.mark_submitted(task_id)

@@ -15,7 +15,7 @@ from .config import load_config
 from .domain import TARGET_INTENTS, Account, Grant, InboundMessage, RoleBinding
 from .opencode import OpenCode
 from .platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
-from .policy import Classifier
+from .review import Reviewer
 from .service import Bridge
 from .store import Store
 from .wecom import WeCom
@@ -148,8 +148,8 @@ def opencode_client(config):
 @asynccontextmanager
 async def bridge_runtime(config, store, key, secrets):
     async with classifier_client(config, key) as client:
-        classifier = Classifier(client, config.classifier.model, timeout=config.classifier.timeout, store=store)
-        bridge = Bridge(config, store, classifier, opencode_client(config))
+        reviewer = Reviewer(client, config.classifier, store)
+        bridge = Bridge(config, store, reviewer, opencode_client(config))
         channels = {account.id: WeCom(account, secrets[account.id], bridge.receive)
                     for account in bridge.accounts.values()}
         yield bridge, channels

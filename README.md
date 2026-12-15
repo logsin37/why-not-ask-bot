@@ -17,18 +17,18 @@
 ```mermaid
 flowchart LR
     W[企微私聊或群聊] -->|文本长连接| I[桥接器：校验账号、会话和任务归属]
-    I -->|本轮委托与角色可用资源| C[DeepSeek 或兼容分类接口]
-    C -->|资源 ID 和复杂度| B[桥接器：校验权限并排队]
-    B -->|本轮规则与委托| O[本机 OpenCode V2 build]
+    I -->|本轮委托| C[DeepSeek 或兼容安全审核接口]
+    C -->|放行或拦截| B[桥接器：按角色授权并排队]
+    B -->|角色权限、固定限制与委托| O[本机 OpenCode V2 build]
     O -->|执行状态和结果| B
     I --- S[(SQLite)]
     B --- S
     B -->|受理编号与结果| W
 ```
 
-1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 先检查来源和当前会话权限，再让分类模型识别整条委托所需的资源。分类失败、资源不明或超出角色授权时拒绝。常规与复杂委托可使用不同的 OpenCode 执行模型，和审核模型分别配置。
-2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。同会话顺序执行；获准使用的文件路径或指定了 `workdir` 的 Shell 目录重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发前复核权限和资源快照；复用会话时还会核对已提交的历史任务权限。
-3. **记录和回传。** SQLite 分开记录任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
+1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 检查来源和会话权限，审核模型仅判定是否触发安全拦截规则。模型拦截或审核接口出错时不派发；正常请求的歧义由 OpenCode 处理。
+2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。派发使用所绑定角色的完整资源和固定安全限制，工具由 OpenCode 选择。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
+3. **记录和回传。** SQLite 分开记录审核调用、任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
 
 应用 **home** 默认是 `~/.wnab/`：配置在 `config/accounts.yaml`，SQLite 在 `state/bridge.sqlite`，日志在 `logs/bridge.log`，管理页运行文件在 `run/`。`data_root` 只决定会话工作目录 `<data_root>/conversations/`，每轮有独立的 `artifacts/` 和 `tmp/`；不填时跟随应用 home。
 
@@ -41,17 +41,17 @@ flowchart LR
 | `path` | `path`、`modes` | `read` 读仓库；`write` 允许原生工具修改文件 |
 | `mcp` | 具体工具的 `action` | `ticket-mcp_get_ticket` |
 
-每项资源写清 `description`，供审核模型匹配用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续审核、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
+每项资源用 `description` 说明用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续准入、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
 
 `resources: []` 可用于问答和整理会话文本。需要「切到 `test` 后读代码」时，同时授予切分支的 Shell 资源和仓库的 `path` 读取资源。OpenCode 的命令规则与目录规则分别检查，`workdir` 增加外部目录权限并提示模型使用该目录，不能将一条命令硬性绑定到该目录。
 
-**权限边界：** RBAC 文件资源受 `data_root`、`~/code/projects/`、`~/.agents/` 和系统临时目录限制，其中 `~/.agents/` 只读。桥接配置、状态库、日志、管理页运行文件和其他会话目录不会随整目录授权开放，当前会话和本轮产物目录有自己的规则。`read`、`edit`、`write` 和 `patch` 由路径规则控制；`glob`、`grep` 按查询式检查，无法逐文件应用排除规则，当前不开放。Shell、Skill 脚本和 MCP 仍以各自的进程或上游身份运行；Code Mode 可直接发送 HTTP 请求，内置工具权限不是操作系统沙箱。
+**权限边界：** RBAC 文件资源受 `data_root`、`~/code/projects/`、`~/.agents/` 和系统临时目录限制，其中 `~/.agents/` 只读。桥接配置、状态库、日志、管理页运行文件和其他会话目录不会随整目录授权开放，当前会话和本轮产物目录有自己的规则。`read`、`edit`、`write` 和 `patch` 由路径规则控制；`glob`、`grep` 按查询式检查，无法逐文件应用排除规则，当前不开放。Shell 的 `rm *` 拒绝规则优先于角色允许规则。Shell、Skill 脚本和 MCP 仍以各自的进程或上游身份运行；Code Mode 可直接发送 HTTP 请求，内置工具权限不是操作系统沙箱。
 
 ### 快速开始
 
 #### 工作站：解压 ZIP，从浏览器管理
 
-需要 Python 3.11+（含 `venv` 和 `pip`）、当前用户可访问的 OpenCode V2、企微智能机器人长连接凭据，以及支持 Chat Completions JSON 输出的分类接口。解压版本 ZIP，在解压目录运行：
+需要 Python 3.11+（含 `venv` 和 `pip`）、当前用户可访问的 OpenCode V2、企微智能机器人长连接凭据，以及支持 Chat Completions JSON 输出的审核接口。解压版本 ZIP，在解压目录运行：
 
 ```sh
 python start.py
@@ -102,7 +102,8 @@ opencode api get /api/info
 | 路径 | 内容 |
 | --- | --- |
 | [`bridge/wecom.py`](bridge/wecom.py) | 企微长连接、回调身份检查、回复和主动推送 |
-| [`bridge/config.py`](bridge/config.py)、[`bridge/policy.py`](bridge/policy.py) | 配置校验、RBAC、分类与 OpenCode 规则编译 |
+| [`bridge/config.py`](bridge/config.py)、[`bridge/policy.py`](bridge/policy.py) | 配置校验、RBAC 与 OpenCode 规则编译 |
+| [`bridge/review.py`](bridge/review.py) | 安全审核规则、调用与结果校验 |
 | [`bridge/service.py`](bridge/service.py)、[`bridge/store.py`](bridge/store.py) | 任务队列、授权复查、状态和消息投递 |
 | [`bridge/opencode.py`](bridge/opencode.py) | OpenCode V2 会话、提交、中断与结果获取 |
 | [`config/accounts.example.yaml`](config/accounts.example.yaml) | 带注释的可提交配置样例 |
@@ -123,7 +124,7 @@ opencode api get /api/info
 
 - 在程序目录检查 `.venv`，在应用 home 检查 `config/accounts.yaml`。已有配置时只编辑用户要求的字段，保留账号 ID、凭据、资源、角色和绑定。CLI 用 `--home` 选择应用 home，也能用 `--config` 显式读取其他 YAML 或旧 TOML 文件；这不会改变 SQLite 所在的 home。
 - 以实际运行桥接器的 Linux 用户检查 `opencode api get /api/info`。核对 `command -v opencode` 和用户已有的执行模型。若 OpenCode 不可用，先定位服务、PATH 或认证问题，复用原有服务。
-- 确认用户要接入的 Bot、分类接口和授权目标。凭据可以由用户在本机文件填写，或由已经配置的环境变量读取；检查时只输出是否已配置。真实配置应保持 `600`，避免将其内容、凭据或连接令牌输出到日志、对话和提交中。
+- 确认用户要接入的 Bot、审核接口和授权目标。凭据可以由用户在本机文件填写，或由已经配置的环境变量读取；检查时只输出是否已配置。真实配置应保持 `600`，避免将其内容、凭据或连接令牌输出到日志、对话和提交中。
 
 ### 2. 配置与授权
 
@@ -131,7 +132,8 @@ opencode api get /api/info
 | --- | --- |
 | `classifier.base_url` | 填 Chat Completions 的基础地址，保留服务需要的 `/v1` 等前缀，程序会追加 `/chat/completions`。支持 HTTP 和 HTTPS；HTTP 会明文传输密钥和请求。 |
 | `classifier.model`、`api_key` | 填网关支持的审核模型 ID；非空 `api_key` 优先，否则读取 `key_env` 指定的变量。 |
-| `opencode.cli`、`default_model`、`complex_model` | 填本机 CLI 名称或绝对路径，以及该 OpenCode 服务实际可用的 `provider/model[#variant]`。 |
+| `classifier.prompt`、`timeout` | `prompt` 可用 YAML 多行字符串替换内置安全规则；省略或填 `null` 使用内置规则。程序固定校验放行/拦截 JSON。请求不指定思考强度或输出 token 预算，沿用服务默认；`timeout` 仍限制单次调用用时。 |
+| `opencode.cli`、`default_model` | 填本机 CLI 名称或绝对路径，以及该 OpenCode 服务实际可用的 `provider/model[#variant]`。新任务统一使用该执行模型；旧 `complex_model` 字段可保留。 |
 | `accounts[].id`、`channel`、`bot_id` | `id` 是桥接器内部稳定 ID；`channel` 填 `wecom`；`bot_id` 填企微智能机器人长连接页面的 BotID。只换同一个 Bot 的 Secret 时保留 `id`；接入不同 Bot 时使用新 `id`。 |
 | `accounts[].secret`、`enabled` | 本地 `secret` 优先。需要从环境读取时将其设为 `null`，并写 `secret_env: "env:WECOM_BOT_A_SECRET"`。旧格式的 `secret_env` 会在同名变量存在时取其值，否则按明文使用。配置齐备后再设 `enabled: true`。 |
 | `mention_prefix`、`task_delegates` | 都可省略。Bot 显示名含空格时填写 `@完整显示名`；代管任务只填用户明确授权的 `userid`。 |
@@ -143,7 +145,7 @@ opencode api get /api/info
 2. 在 `access.roles.<角色名>.resources` 引用上一步的资源 ID。首次连通测试可留空。授予 Shell 时按用户需要选择命令级匹配；`shell` 的 `*` 或 `execute` 的 `*` 应作为明确的授权选择，尤其是放入默认角色时。
 3. 按用户指定设置默认、私聊或群角色。临时调整单个已知会话时优先用 SQLite CLI，不必改 YAML。资源改名时同步检查角色引用；已持久化的任务还带旧资源快照，改名或改定义可能使旧任务无法通过复核。旧权限格式仍兼容，迁移到 `access` 时要重新绑定旧的 SQLite 权限例外。
 
-未知会话 ID 时，从程序目录执行 `.venv/bin/python -m bridge.main --discover wecom-a`（换成实际账号 ID）。一个 Bot 同时只允许一条长连接：如果该 Bot 已在运行，先征得用户同意暂停现有服务。认证后请用户私聊发送「识别ID」，或在目标群 `@` 机器人发送「识别ID」。识别模式只在终端显示 ID，不使用分类接口、不派发任务，也不会自动授权。用 `Ctrl+C` 退出后恢复原服务。
+未知会话 ID 时，从程序目录执行 `.venv/bin/python -m bridge.main --discover wecom-a`（换成实际账号 ID）。一个 Bot 同时只允许一条长连接：如果该 Bot 已在运行，先征得用户同意暂停现有服务。认证后请用户私聊发送「识别ID」，或在目标群 `@` 机器人发送「识别ID」。识别模式只在终端显示 ID，不使用审核接口、不派发任务，也不会自动授权。用 `Ctrl+C` 退出后恢复原服务。
 
 ```sh
 # 把 wecom-a、ID 和角色名换成实际值；若使用自定义 home，加上 --home <路径>。
@@ -178,7 +180,7 @@ opencode api get /api/info
    systemctl --user stop why-not-ask-bot
    ```
 
-配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。企微已认证但返回「委托未通过审核」时，核对分类接口和模型，检查当前会话角色及本轮所需资源，再按用户授权处理。
+配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题查 `state/bridge.sqlite` 的 `review_calls`：`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，管理页测试的该字段为空。记录含模型、提示词摘要、请求参数、耗时、HTTP 状态、结束原因、用量和结构化结论，不重复保存聊天正文或思考过程。工具被拒绝时核对角色资源和固定规则。
 
 ### 4. 从旧布局迁移
 

@@ -10,11 +10,13 @@ classifier:
   api_key: "" # 在本地配置填 SK。
   key_env: "DEEPSEEK_API_KEY" # api_key 留空时从同名环境变量读。
   timeout: 20 # 单次准入审核的超时秒数。
+  # 不发送 thinking、reasoning_effort 或输出 token 上限，使用接口默认值。
+  # prompt: | # 可选：替换内置安全规则。省略或 null 使用默认规则，不能填空白。
+  #   只拦截攻击、凭据窃取、越权外发和破坏性操作。正常请求交由 OpenCode 在角色权限内执行。
 
 opencode:
   cli: "opencode" # 可执行文件名或绝对路径。
-  default_model: "provider/model" # 常规任务用已配置的模型。
-  complex_model: "provider/complex-model" # 复杂任务用的模型。
+  default_model: "provider/model" # 所有新任务的执行模型。审核器不再判断复杂度。
   timeout: 900 # OpenCode 等待上限，单位为秒。
 
 accounts:

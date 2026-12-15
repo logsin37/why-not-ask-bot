@@ -55,6 +55,14 @@ class ClassifierConfig(StrictModel):
     api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     model: str = "deepseek-flash"
     timeout: float = Field(default=20, gt=0, le=120)
+    prompt: str | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def validate_prompt(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("审核提示词不能为空；省略此项可使用内置规则")
+        return value
 
     @field_validator("api_key")
     @classmethod
@@ -72,7 +80,7 @@ class ClassifierConfig(StrictModel):
 class OpenCodeConfig(StrictModel):
     cli: str = Field(default="opencode", min_length=1, max_length=4096)
     default_model: str = "provider/model"
-    complex_model: str = "provider/complex-model"
+    complex_model: str | None = None  # Accepted for compatibility with older startup YAML.
     timeout: float = Field(default=900, ge=10, le=7200)
 
 
@@ -93,9 +101,8 @@ class Config(StrictModel):
         if (not url.hostname or url.username is not None or url.password is not None
                 or url.query or url.fragment or url.scheme not in {"http", "https"}):
             raise ValueError("分类 API 必须使用 http:// 或 https://，且地址不能带用户名、密码、查询参数或片段")
-        for model in (self.opencode.default_model, self.opencode.complex_model):
-            if not re.fullmatch(MODEL, model):
-                raise ValueError("OpenCode 模型格式为 provider/model[#variant]")
+        if not re.fullmatch(MODEL, self.opencode.default_model):
+            raise ValueError("OpenCode 模型格式为 provider/model[#variant]")
         root = self.root
         if absolute_path(str(self.home)) != self.home:
             raise ValueError("应用 home 不能使用符号链接。")

@@ -103,7 +103,7 @@ $("accounts").addEventListener("change", () => selectAccount($("accounts").value
 action("save", async () => {
   const values = (...keys) => Object.fromEntries(keys.map((key) => [key, $(key).value.trim()]));
   const data = { classifier: values("base_url", "model", "api_key"),
-    opencode: values("cli", "default_model", "complex_model") };
+    opencode: values("cli", "default_model") };
   const id = $("account_id").value.trim();
   if (id || $("bot_id").value || $("secret").value) {
     data.account = { ...values("bot_id", "secret"), id, enabled: $("enabled").checked };
@@ -115,14 +115,12 @@ action("save", async () => {
 action("opencode", async () => {
   const result = await request("opencode", { cli: $("cli").value.trim() });
   $("models").replaceChildren(...result.models.map((model) => new Option(model, model)));
-  for (const id of ["default_model", "complex_model"]) {
-    if (!result.models.includes($(id).value)) $(id).value = "";
-  }
+  if (!result.models.includes($("default_model").value)) $("default_model").value = "";
   return `OpenCode ${result.version} 已连接，加载了 ${result.models.length} 个模型选项。`;
 });
 action("classifier", async () => {
   await request("classifier", {});
-  return "审核接口返回了有效分类。";
+  return "审核接口已连接，测试问答通过审核。";
 });
 action("wecom", async () => {
   await request("wecom", { account_id: $("accounts").value });

@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from contextlib import closing
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -20,11 +21,11 @@ from ruamel.yaml import YAML
 
 from .autostart import configure_login
 from .config import MODEL, Config, load_config, read_yaml
-from .domain import Account, InboundMessage
-from .main import bridge_runtime, classifier_client, opencode_client, shutdown_event, state_lock
+from .domain import InboundMessage
+from .main import bridge_runtime, classifier_client, opencode_client, shutdown_event, state_directory, state_lock
 from .opencode import OpenCodeError
 from .platform_paths import directory_lock, private_directory
-from .policy import Classifier
+from .review import Reviewer
 from .store import Store
 from .wecom import WeCom
 
@@ -32,7 +33,7 @@ from .wecom import WeCom
 log = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("web")
 SETTINGS_FIELDS = {"classifier": ("base_url", "model", "api_key"),
-                   "opencode": ("cli", "default_model", "complex_model")}
+                   "opencode": ("cli", "default_model")}
 
 
 def default_cli() -> str:
@@ -104,7 +105,7 @@ class Manager:
         return {
             "classifier": {"base_url": config.classifier.base_url, "model": config.classifier.model,
                            "has_key": bool(config.classifier.api_key or os.environ.get(config.classifier.key_env))},
-            "opencode": config.opencode.model_dump(exclude={"timeout"}),
+            "opencode": config.opencode.model_dump(exclude={"timeout", "complex_model"}),
             "accounts": [{"id": account.id, "bot_id": account.bot_id, "enabled": account.enabled,
                           "has_secret": bool(account.secret or account.secret_env)} for account in config.accounts],
         }
@@ -139,9 +140,9 @@ class Manager:
         key, bot_secrets = credentials(config)
         version, models = await opencode_client(config).inspect()
         options = model_options(models)
-        for model in (config.opencode.default_model, config.opencode.complex_model):
-            if model not in options:
-                raise ValueError(f"OpenCode {version} 未提供所选执行模型：{model}")
+        model = config.opencode.default_model
+        if model not in options:
+            raise ValueError(f"OpenCode {version} 未提供所选执行模型：{model}")
         self.worker_stop.clear()
         self.error = ""
         ready = asyncio.get_running_loop().create_future()
@@ -193,14 +194,15 @@ class Manager:
                 log.error("恢复桥接失败：%s", self.error)
 
     async def check_classifier(self, config):
-        async with classifier_client(config, config.classifier.read_api_key()) as client:
-            probe = Account.model_validate({"id": "probe", "bot_id": "probe", "enabled": True,
-                "secret_env": "env:UNUSED", "access": {"roles": {"chat": {}}, "default_role": "chat"}})
-            message = InboundMessage("probe", "probe", "single", "probe", "probe", "请用一句话介绍你自己。")
-            result = await Classifier(client, config.classifier.model, timeout=config.classifier.timeout).classify(
-                probe, message, None)
-            if result is None or result.resources:
-                raise ValueError("审核接口未返回有效的问答分类，请核对地址、凭据和模型。")
+        key = config.classifier.read_api_key()
+        message = InboundMessage("probe", "probe", "single", "probe", "probe", "请用一句话介绍你自己。")
+        with closing(Store(state_directory(config.home) / "bridge.sqlite")) as store:
+            async with classifier_client(config, key) as client:
+                result = await Reviewer(client, config.classifier, store).review(message, None, inbox_seq=None)
+        if result is None:
+            raise ValueError("审核接口未返回有效结论，请核对地址、凭据、模型和提示词。")
+        if result.verdict == "block":
+            raise ValueError("审核接口已连接，但拦截了测试问答，请检查审核提示词。")
 
     async def check_wecom(self, config, account_id):
         account = next((item for item in config.accounts if item.id == account_id), None)

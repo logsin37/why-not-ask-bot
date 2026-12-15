@@ -80,7 +80,7 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
         manager = admin.Manager(tmp_path.resolve(), asyncio.Event())
         manager.save({"account": {"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True},
                       "classifier": {"api_key": "fixture-key"},
-                      "opencode": {"default_model": "local/test", "complex_model": "local/test"}})
+                      "opencode": {"default_model": "local/test"}})
         await manager.resume()
         assert manager.worker is None  # Saving never activates a Bot.
         await manager.start(remember=True)
