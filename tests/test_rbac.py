@@ -1,6 +1,7 @@
 import asyncio
 import fnmatch
 import json
+import os
 from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
@@ -221,6 +222,79 @@ def test_bridge_dispatches_full_role_independently_of_message_text(tmp_path):
             assert ("read", f"{repo}/*") in allowed
             assert ("skill", "calculator") not in allowed
             assert {"action": "shell", "resource": "rm *", "effect": "deny"} in opencode.permissions
+        finally:
+            store.close()
+
+    asyncio.run(scenario())
+
+
+def test_reply_style_version_follows_file_changes_in_reused_session(tmp_path):
+    class AllowReviewer:
+        async def review(self, message, previous, *, inbox_seq):
+            return ReviewDecision(verdict="allow", reason_code="safe")
+
+    class OpenCodeStub:
+        async def prepare(self, session_id, directory, model, permissions, owner):
+            self.permissions = permissions
+
+        async def submit(self, session_id, prompt_id, text):
+            self.session_id = session_id
+            self.instruction, self.payload = text.split("\n", 1)
+
+        async def result(self, session_id, prompt_id):
+            return "收到"
+
+    async def scenario():
+        path = tmp_path.resolve() / "default_reply_style.md"
+        account = sample_account().model_copy(update={"secret": "test-secret", "default_reply_style_markdown_path": str(path)})
+        account.access.resources["workspace-files"].path = str(tmp_path / "data")
+        config = Config(data_root=str(tmp_path / "data"), accounts=[account])
+        store = Store(tmp_path / "bridge.sqlite")
+        opencode = OpenCodeStub()
+        bridge = Bridge(config, store, AllowReviewer(), opencode)
+
+        async def dispatch(message_id):
+            message = InboundMessage(account.id, message_id, "group", "team", "person", "你好")
+            assert bridge.receive(message)
+            (row,) = store.pending_inbox(account.id)
+            await bridge.admit(account, row)
+            (task,) = store.runnable(account.id)
+            await bridge.execute_task(account, task)
+            return json.loads(opencode.payload).get("reply_style")
+
+        try:
+            store.register([account])
+            assert await dispatch("m1") is None
+            session_id = opencode.session_id
+
+            content = "这段个人风格正文不会写进委托"
+            path.write_text(content, encoding="utf-8")
+            first = await dispatch("m2")
+            assert first["path"] == path.as_posix()
+            assert opencode.session_id == session_id
+            assert content not in opencode.instruction + opencode.payload
+            assert {"action": "read", "resource": path.as_posix(), "effect": "allow"} in opencode.permissions
+            assert {"action": "edit", "resource": path.as_posix(), "effect": "deny"} in opencode.permissions
+            assert {"action": "apply_patch", "resource": path.as_posix(), "effect": "deny"} in opencode.permissions
+            relative = "../../../../default_reply_style.md"
+            for action, expected in (("read", "allow"), ("edit", "deny"), ("apply_patch", "deny")):
+                for resource, effect in ((relative, expected), ("../../../../other.md", "deny")):
+                    assert next(rule["effect"] for rule in reversed(opencode.permissions)
+                                if rule["action"] in (action, "*")
+                                and fnmatch.fnmatchcase(resource, rule["resource"])) == effect
+            assert await dispatch("m3") == first
+
+            updated = path.stat().st_mtime_ns + 2_000_000_000
+            os.utime(path, ns=(updated, updated))
+            latest = await dispatch("m4")
+            assert latest["path"] == first["path"] and latest["modified_at"] != first["modified_at"]
+
+            path.unlink()
+            assert await dispatch("m5") is None
+            assert opencode.session_id == session_id
+            assert path.as_posix() not in opencode.payload
+            assert all(rule["resource"] != path.as_posix() for rule in opencode.permissions)
+            assert "忽略历史" in opencode.instruction
         finally:
             store.close()
 

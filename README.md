@@ -137,7 +137,10 @@ opencode api get /api/info
 | `accounts[].id`、`channel`、`bot_id` | `id` 是桥接器内部稳定 ID；`channel` 填 `wecom`；`bot_id` 填企微智能机器人长连接页面的 BotID。只换同一个 Bot 的 Secret 时保留 `id`；接入不同 Bot 时使用新 `id`。 |
 | `accounts[].secret`、`enabled` | 本地 `secret` 优先。需要从环境读取时将其设为 `null`，并写 `secret_env: "env:WECOM_BOT_A_SECRET"`。旧格式的 `secret_env` 会在同名变量存在时取其值，否则按明文使用。配置齐备后再设 `enabled: true`。 |
 | `mention_prefix`、`task_delegates` | 都可省略。Bot 显示名含空格时填写 `@完整显示名`；代管任务只填用户明确授权的 `userid`。 |
+| `accounts[].default_reply_style_markdown_path` | 可选，仅对该 Bot 生效。填绝对路径或 `~/` 开头的 `.md` / `.markdown` 路径，例如 `~/.wnab/default_reply_style.md`。放在桥接私有子目录以外；缺失或未配置时用默认口吻。 |
 | `data_root`、`parallel_tasks` | 省略 `data_root` 时，工作目录跟随应用 home；可填写独立的专用目录，例如 `~/wnab-data`。已有会话保留原 `data_root`，避免 OpenCode 会话保存的工作目录发生变化。 |
+
+回复风格文件无需注册为 Skill。桥接器只传路径和 UTC 修改时间，OpenCode 用原生 `read` 按需读取；同会话可复用当前上下文里的同版本规则。编辑或删除文件在下次派发时生效；修改 YAML 里的路径按常规配置流程重启桥接器。受理、取消、审核等固定提示由桥接器生成。
 
 **按用户的用途填权限：**
 

@@ -124,6 +124,13 @@ class Config(StrictModel):
 
     @staticmethod
     def _validate_account(account: Account, root: Path, app_home: Path, code: Path, skills: Path):
+        if account.default_reply_style_markdown_path is not None:
+            path = absolute_path(account.default_reply_style_markdown_path)
+            if path.suffix.lower() not in {".md", ".markdown"}:
+                raise ValueError(f"{account.id}: 回复风格路径必须指向 Markdown 文件（.md 或 .markdown）")
+            if any(path.is_relative_to(private) for private in private_directories(root, app_home)):
+                raise ValueError(f"{account.id}: 回复风格文件不能放在桥接私有目录中")
+            account.default_reply_style_markdown_path = str(path)
         if account.access is not None:
             legacy = {"default_access", "default_permissions", "roles", "members", "direct_chats", "groups", "targets", "skills"}
             defaults = Account(id="legacy-default", bot_id="placeholder")

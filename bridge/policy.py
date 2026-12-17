@@ -1,3 +1,4 @@
+from os.path import relpath
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -123,8 +124,10 @@ def execution_scope(account: Account, message: InboundMessage, store: "Store") -
 
 def make_permissions(account: Account, decision: Decision | ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
-                     app_home: Path = DEFAULT_HOME, config_file: Path | None = None) -> list[dict]:
+                     app_home: Path = DEFAULT_HOME, config_file: Path | None = None,
+                     reply_style_file: Path | None = None) -> list[dict]:
     rules = []
+    style_paths = []
 
     def add(action: str, resource: str, effect: str = "allow"):
         rules.append({"action": action, "resource": resource, "effect": effect})
@@ -174,6 +177,14 @@ def make_permissions(account: Account, decision: Decision | ResourceDecision, di
                 add(resource.action, "*")
     else:
         add_legacy_permissions(account, decision, add, path_rules, allow_external)
+    if reply_style_file is not None:
+        style_paths.append(reply_style_file.as_posix())
+        if reply_style_file.drive.lower() == directory.drive.lower():
+            # OpenCode uses a path relative to the session for reads inside its Git worktree.
+            style_paths.append(Path(relpath(reply_style_file, directory)).as_posix())
+        for path in style_paths:
+            add("read", path)
+        add("external_directory", reply_style_file.parent.as_posix().rstrip("/") + "/*")
     for path in private_directories(data_root or app_home, app_home):
         for action in ("read", "edit", "apply_patch", "external_directory"):
             path_rules(action, path, "deny")
@@ -184,6 +195,9 @@ def make_permissions(account: Account, decision: Decision | ResourceDecision, di
     if config_file is not None:
         for action in ("read", "edit", "apply_patch"):
             path_rules(action, config_file, "deny")
+    for path in style_paths:
+        for action in ("edit", "apply_patch"):
+            add(action, path, "deny")
     add("shell", "rm *", "deny")
     for action in ("read", "edit", "apply_patch"):
         for resource in (".env", "*/.env", ".env.*", "*/.env.*", ".git", "*/.git", ".git/*", "*/.git/*"):

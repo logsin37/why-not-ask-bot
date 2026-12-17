@@ -95,6 +95,7 @@ class Account(StrictModel):
     enabled: bool = False
     external_tenant: str | None = None
     mention_prefix: Annotated[str, StringConstraints(min_length=2, max_length=128, pattern=r"^[@＠][^\r\n\x00]+$")] | None = None
+    default_reply_style_markdown_path: str | None = None
     access: AccessPolicy | None = None
     default_access: bool = False
     default_permissions: Grant = Field(default_factory=lambda: Grant(answer=True))

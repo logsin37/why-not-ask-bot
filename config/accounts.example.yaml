@@ -28,6 +28,7 @@ accounts:
     enabled: false # 填好真实 BotID 和 Secret 后设为 true。
     external_tenant: null # 可选的企业备注。
     mention_prefix: null # 可选。显示名带空格时填完整前缀，例如 "@协作 助手"。
+    # default_reply_style_markdown_path: "~/.wnab/default_reply_style.md" # 仅本 Bot，文件缺失时忽略。
     task_delegates: [] # 可选。允许代查、续接或取消原会话他人任务的 userid。
 
     access:
