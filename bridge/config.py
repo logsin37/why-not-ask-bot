@@ -4,7 +4,7 @@ import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from pydantic import Field, PrivateAttr, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import AnyHttpUrl, Field, PrivateAttr, SecretStr, ValidationInfo, field_validator, model_validator
 from ruamel.yaml import YAML, YAMLError
 
 from .domain import TARGET_INTENTS, Account, EnvName, McpResource, PathResource, SkillResource, StrictModel, ToolResource, read_secret
@@ -84,8 +84,47 @@ class OpenCodeConfig(StrictModel):
     timeout: float = Field(default=900, ge=10, le=7200)
 
 
+class AdminConfig(StrictModel):
+    port: int = Field(default=0, ge=0, le=65535)
+    username: str = Field(default="admin", min_length=1, max_length=128)
+    password: SecretStr | None = Field(default=None, max_length=512, repr=False, exclude=True)
+    public_origin: AnyHttpUrl | None = None
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        if ":" in value or any(ord(char) < 32 or ord(char) == 127 for char in value) or not value.strip():
+            raise ValueError("管理用户名不能为空、含冒号或控制字符")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            password = value.get_secret_value()
+            if not password.strip() or any(ord(char) < 32 or ord(char) == 127 for char in password):
+                raise ValueError("管理密码不能为空白或含控制字符；关闭 Basic 认证请省略 password 或设为 null")
+        return value
+
+    @field_validator("public_origin")
+    @classmethod
+    def validate_public_origin(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if value is not None and (value.scheme != "https" or value.username is not None or value.password is not None
+                                  or value.path not in (None, "/") or value.query is not None
+                                  or value.fragment is not None or value.port == 0):
+            raise ValueError("公网地址必须是 HTTPS 源地址，例如 https://bridge.example.com，不能包含路径、凭据或参数")
+        return value
+
+    @model_validator(mode="after")
+    def validate_public_access(self):
+        if self.public_origin is not None and (self.password is None or self.port == 0):
+            raise ValueError("配置 admin.public_origin 时必须同时设置 admin.password 和固定 admin.port")
+        return self
+
+
 class Config(StrictModel):
     data_root: str | None = None
+    admin: AdminConfig = Field(default_factory=AdminConfig)
     classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     accounts: list[Account]

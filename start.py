@@ -11,7 +11,9 @@ import urllib.request
 import venv
 import webbrowser
 from pathlib import Path
+from urllib.error import HTTPError
 
+from bridge.admin_auth import BASIC_CHALLENGE
 from bridge.platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
 
 
@@ -38,15 +40,22 @@ def prepare():
 def manager_url(home):
     try:
         info = json.loads((home / "run" / "admin.json").read_text(encoding="utf-8"))
-        port, token = info["port"], info["token"]
-        if type(port) is not int or not 1 <= port <= 65535 or not isinstance(token, str):
+        port, token = info["port"], info.get("token")
+        basic = info.get("auth") == "basic"
+        if type(port) is not int or not 1 <= port <= 65535 or (not basic and not isinstance(token, str)):
             return None
         url = f"http://127.0.0.1:{port}"
-        request = urllib.request.Request(f"{url}/api/status", headers={"Authorization": f"Bearer {token}"})
+        headers = {} if basic else {"Authorization": f"Bearer {token}"}
+        request = urllib.request.Request(f"{url}/api/status", headers=headers)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=0.5) as response:
-            if response.status == 200 and "running" in json.load(response):
-                return f"{url}/#{token}"
+        try:
+            with opener.open(request, timeout=0.5) as response:
+                if not basic and response.status == 200 and "running" in json.load(response):
+                    return f"{url}/#{token}"
+        except HTTPError as error:
+            error.close()
+            if basic and error.code == 401 and error.headers.get("WWW-Authenticate") == BASIC_CHALLENGE:
+                return f"{url}/"
     except (ValueError, OSError, KeyError, TypeError):
         pass
     return None

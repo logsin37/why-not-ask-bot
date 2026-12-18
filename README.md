@@ -65,6 +65,8 @@ macOS / Linux 上也可以用 `python3 start.py`；Windows 上装了 Python Laun
 
 管理页只监听本机 `127.0.0.1`。用 `python start.py --home ~/my-bridge` 或设置 `WNAB_HOME` 可更改应用 home，命令行参数优先。`data_root` 和高级角色在该 home 的 `config/accounts.yaml` 维护；编辑前先停止桥接。页面保存时保留已有角色和资源。不使用 systemd 时，可以在网页开启登录自启：Windows 登录项、macOS `LaunchAgent` 或 Linux 桌面自启。升级时先退出旧后台，再解压启动新版；若程序目录改变，重新注册登录启动项。
 
+`admin.password` 启用 HTTP Basic 登录，覆盖管理页、静态资源和 API；省略或设为 `null` 则继续使用本机管理链接里的临时令牌。通过公网 Nginx 和 FRP 访问时，按[公网反代配置](#公网反代配置)设置密码、固定端口和 HTTPS 域名。
+
 维护者在仓库根目录运行 `python3 build_zip.py` 可生成 `dist/why-not-ask-bot-v<版本>.zip`。发布 ZIP 不包含 `.venv`、真实配置或状态。Windows / macOS 已加入平台适配，实际发布前需在对应系统验证。
 
 #### 开发或 Linux 常驻：命令行启动
@@ -184,6 +186,31 @@ opencode api get /api/info
    ```
 
 配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题查 `state/bridge.sqlite` 的 `review_calls`：`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，管理页测试的该字段为空。记录含模型、提示词摘要、请求参数、耗时、HTTP 状态、结束原因、用量和结构化结论，不重复保存聊天正文或思考过程。工具被拒绝时核对角色资源和固定规则。
+
+#### 公网反代配置
+
+在应用 home 的 `config/accounts.yaml` 追加或更新以下配置，保留原有账号和授权。密码使用独立的长随机值；修改配置后通过 `systemctl --user restart why-not-ask-bot` 重新加载管理端。
+
+```yaml
+admin:
+  port: 8765
+  username: "admin"
+  password: "替换成实际随机密码"
+  public_origin: "https://bridge.example.com"
+```
+
+将 FRP 的本地目标设为 `127.0.0.1:8765`，启用 FRP 传输加密，并让 FRP 在网关侧的转发端口只对 Nginx 可达。为管理端使用独立的 HTTPS 域名；在该站点已有证书的 `server` 块里添加下列配置。假设 FRP 的网关侧端口是 `18765`，且与 Nginx 同机：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18765;
+    proxy_set_header Host $http_host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_intercept_errors off;
+}
+```
+
+`public_origin` 填浏览器实际访问的 HTTPS 源地址；使用非标准端口时写上端口。Nginx 保留原始 `Host` 和 `Origin`，桥接器会校验写请求的来源。HTTP 入口应只重定向到 HTTPS，且不要把 `Authorization` 写入网关日志。联调时确认公网页面未登录返回 `401` 和 `WWW-Authenticate`，正确登录后可以查看状态。
 
 ### 4. 从旧布局迁移
 

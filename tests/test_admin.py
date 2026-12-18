@@ -8,10 +8,14 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from aiohttp import encode_basic_auth
 from aiohttp.test_utils import TestClient, TestServer
+from pydantic import ValidationError
 
 from bridge import admin
+from bridge.config import AdminConfig
 from bridge.main import state_lock
+from start import manager_url
 
 
 def test_web_auth_and_config_round_trip(tmp_path, monkeypatch):
@@ -24,7 +28,7 @@ def test_web_auth_and_config_round_trip(tmp_path, monkeypatch):
             "classifier": {"api_key": "test-classifier-key"},
         }
         headers = {"Authorization": "Bearer isolated-token"}
-        async with TestClient(TestServer(admin.application(manager, "isolated-token", []))) as browser:
+        async with TestClient(TestServer(admin.application(manager, "isolated-token", [], AdminConfig()))) as browser:
             origin = str(browser.make_url("/")).rstrip("/")
             assert (await browser.get("/api/settings")).status == 401
             assert (await browser.get("/api/settings", headers={**headers, "Host": "example.test"})).status == 403
@@ -50,6 +54,80 @@ def test_web_auth_and_config_round_trip(tmp_path, monkeypatch):
             assert manager.raw() == raw
 
     asyncio.run(scenario())
+
+
+def test_web_basic_auth_protects_page_and_api(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin, "configure_login", lambda *_: False)
+    manager = admin.Manager(tmp_path.resolve(), asyncio.Event())
+    password = "fixture-password:with-colon"
+    auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
+    raw = {"admin": {"port": 8765, "username": "bridge-user", "password": password,
+                     "public_origin": "https://bridge.example.test:8443"}, "accounts": []}
+    manager.path.write_text(json.dumps(raw), encoding="utf-8")
+
+    async def scenario():
+        app = admin.application(manager, "unused-token", [], manager.validate_config(manager.raw()).admin)
+        async with TestClient(TestServer(app)) as browser:
+            for path in ("/", "/app.js", "/style.css", "/api/status", "/api/settings", "/unknown"):
+                challenge = await browser.get(path)
+                assert challenge.status == 401
+                assert challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
+                assert challenge.headers["Cache-Control"] == "no-store"
+            for header in ("Bearer unused-token", "Basic !!!", encode_basic_auth("wrong", password)):
+                assert (await browser.get("/", headers={"Authorization": header})).status == 401
+            page = await browser.get("/", headers=auth_header)
+            assert page.status == 200
+            assert 'name="bridge-auth" content="basic"' in await page.text()
+            assert (await browser.get("/api/settings", headers={
+                "Authorization": encode_basic_auth("bridge-user", "wrong-password")
+            })).status == 401
+            settings = await browser.get("/api/settings", headers=auth_header)
+            assert settings.status == 200
+            assert password not in await settings.text()
+            assert "admin" not in await settings.json()
+            origin = str(browser.make_url("/")).rstrip("/")
+            bad_origin = await browser.post("/api/save", json={"account": {}},
+                                            headers={**auth_header, "Origin": "https://attacker.example"})
+            assert bad_origin.status == 403
+            wrong_content_type = await browser.post("/api/save", data='{"account": {}}',
+                                                    headers={**auth_header, "Origin": origin,
+                                                             "Content-Type": "text/plain"})
+            assert wrong_content_type.status == 415
+
+            proxy_headers = {"Host": "bridge.example.test:8443", "Origin": "https://bridge.example.test:8443"}
+            assert (await browser.get("/", headers={"Host": proxy_headers["Host"]})).status == 401
+            assert (await browser.get("/", headers={"Host": "other.example.test", **auth_header})).status == 403
+            assert (await browser.post("/api/save", json={}, headers={
+                **proxy_headers, **auth_header, "Origin": "http://bridge.example.test:8443",
+            })).status == 403
+            saved = await browser.post("/api/save", json={"opencode": {"cli": "fixture-opencode"}},
+                                       headers={**proxy_headers, **auth_header})
+            assert saved.status == 200
+            assert manager.raw()["admin"] == raw["admin"]
+            assert manager.raw()["opencode"]["cli"] == "fixture-opencode"
+            proxy_headers["Origin"] = "https://attacker.example"
+            proxy_headers["X-Forwarded-Host"] = "attacker.example"
+            assert (await browser.post("/api/save", json={}, headers={**proxy_headers, **auth_header})).status == 403
+            proxy_headers.pop("Origin")
+            assert (await browser.post("/api/save", json={}, headers={**proxy_headers, **auth_header})).status == 403
+
+            run = tmp_path / "run"
+            run.mkdir()
+            admin.atomic_write(run / "admin.json", lambda handle: json.dump({"port": browser.server.port, "auth": "basic"}, handle))
+            assert await asyncio.to_thread(manager_url, tmp_path) == f"http://127.0.0.1:{browser.server.port}/"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("values", [{"password": ""}, {"password": "  "}, {"password": "secret\n"},
+                                    {"username": "admin:user"}, {"username": " "}, {"port": 65536},
+                                    {"port": 8765, "public_origin": "https://bridge.example.test"},
+                                    {"password": "fixture", "public_origin": "https://bridge.example.test"},
+                                    {"port": 8765, "password": "fixture", "public_origin": "http://bridge.example.test"},
+                                    {"port": 8765, "password": "fixture", "public_origin": "https://bridge.example.test/path"}])
+def test_invalid_admin_config(values):
+    with pytest.raises(ValidationError):
+        AdminConfig.model_validate(values)
 
 
 def test_state_lock_excludes_second_instance(tmp_path):

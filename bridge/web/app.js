@@ -1,9 +1,11 @@
 const $ = (id) => document.getElementById(id);
+const basicAuth = document.querySelector('meta[name="bridge-auth"]').content === "basic";
 const fragment = location.hash.slice(1);
 if (fragment) {
-  sessionStorage.setItem("why-not-ask-bot-token", fragment);
+  if (!basicAuth) sessionStorage.setItem("why-not-ask-bot-token", fragment);
   history.replaceState(null, "", "/");
 }
+if (basicAuth) sessionStorage.removeItem("why-not-ask-bot-token");
 const token = sessionStorage.getItem("why-not-ask-bot-token");
 let accounts = [];
 let pending = false;
@@ -11,15 +13,17 @@ let running = false;
 let exited = false;
 
 async function request(path, body) {
-  const headers = { Authorization: `Bearer ${token}` };
-  const options = { headers };
+  const headers = basicAuth ? {} : { Authorization: `Bearer ${token}` };
+  const options = { headers, credentials: "same-origin" };
   if (body !== undefined) {
     options.method = "POST";
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
   }
   const response = await fetch(`/api/${path}`, options);
-  if (response.status === 401) throw new Error("管理链接已失效，请重新运行 start.py 打开本机管理页。");
+  if (response.status === 401) throw new Error(basicAuth
+    ? "登录认证失败，请重新打开管理页并输入用户名和密码。"
+    : "管理链接已失效，请重新运行 start.py 打开本机管理页。");
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || `操作失败 (${response.status})`);
   return result;
@@ -141,7 +145,7 @@ action("login", async () => {
 
 async function initialize() {
   try {
-    if (!token) throw new Error("请运行 start.py 打开本机管理页。");
+    if (!basicAuth && !token) throw new Error("请运行 start.py 打开本机管理页。");
     await loadSettings();
     $("panel").hidden = false;
     notice("管理页已连接。关闭浏览器不会停止桥接。");

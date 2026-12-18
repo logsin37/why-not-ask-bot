@@ -4,6 +4,12 @@
 # data_root: "~/bot-workspace" # 会话工作目录和产物；省略时跟随应用 home。
 parallel_tasks: 4 # 同时运行的任务数。同一会话仍按顺序执行。
 
+admin:
+  port: 0 # 0 使用随机本机端口；通过 FRP 转发时填固定端口，例如 8765。
+  username: "admin" # HTTP Basic 登录用户名。
+  password: null # 设置长随机密码后启用 HTTP Basic；null 保留本机令牌模式。
+  # public_origin: "https://bridge.example.com" # 经 HTTPS 反代时填写实际域名，需同时设置固定端口和密码。
+
 classifier:
   base_url: "https://api.deepseek.com" # API 基础地址。程序追加 /chat/completions。
   model: "deepseek-flash" # 使用该 API 支持的模型 ID。

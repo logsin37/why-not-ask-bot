@@ -1,7 +1,6 @@
 """Local, browser-based configuration and supervision of the bridge."""
 
 import asyncio
-import hmac
 import json
 import logging
 import os
@@ -12,6 +11,7 @@ import sqlite3
 import sys
 import tempfile
 from contextlib import closing
+from hmac import compare_digest
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -19,8 +19,9 @@ from aiohttp import web
 from pydantic import ValidationError
 from ruamel.yaml import YAML
 
+from .admin_auth import BASIC_CHALLENGE, matches_basic
 from .autostart import configure_login
-from .config import MODEL, Config, load_config, read_yaml
+from .config import MODEL, AdminConfig, Config, load_config, read_yaml
 from .domain import InboundMessage
 from .main import bridge_runtime, classifier_client, opencode_client, shutdown_event, state_directory, state_lock
 from .opencode import OpenCodeError
@@ -34,6 +35,9 @@ log = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("web")
 SETTINGS_FIELDS = {"classifier": ("base_url", "model", "api_key"),
                    "opencode": ("cli", "default_model")}
+SECURITY_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                    "X-Content-Type-Options": "nosniff"}
 
 
 def default_cli() -> str:
@@ -241,23 +245,44 @@ def login_command(home):
     return [str(python), str(script), "--serve", "--home", str(home)]
 
 
-def application(manager, token, command):
+def application(manager, token, command, config: AdminConfig):
+    basic_credentials = None
+    if config.password is not None:
+        basic_credentials = f"{config.username}:{config.password.get_secret_value()}".encode()
+    public_origin = str(config.public_origin).removesuffix("/") if config.public_origin else ""
+    public_host = public_origin.removeprefix("https://")
+    bearer = f"Bearer {token}".encode()
+
     @web.middleware
     async def security(request, handler):
-        port = request.transport.get_extra_info("sockname")[1]
-        host = f"127.0.0.1:{port}"
-        if request.host != host:
-            raise web.HTTPForbidden()
-        if request.path.startswith("/api/"):
-            supplied = request.headers.get("Authorization", "")
-            if not hmac.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
-                raise web.HTTPUnauthorized()
-            if request.method == "POST" and request.headers.get("Origin") != f"http://{host}":
+        try:
+            port = request.transport.get_extra_info("sockname")[1]
+            host = request.headers.get("Host", "").lower()
+            if host == f"127.0.0.1:{port}":
+                origin = f"http://{host}"
+            elif public_host and host == public_host:
+                origin = public_origin
+            else:
                 raise web.HTTPForbidden()
-        response = await handler(request)
-        response.headers.update({"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-                                 "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-                                 "X-Content-Type-Options": "nosniff"})
+
+            api_request = request.path.startswith("/api/")
+            supplied = request.headers.get("Authorization", "")
+            if basic_credentials is not None:
+                if not matches_basic(supplied, basic_credentials):
+                    raise web.HTTPUnauthorized(headers={"WWW-Authenticate": BASIC_CHALLENGE})
+            elif api_request and not compare_digest(supplied.encode(errors="replace"), bearer):
+                raise web.HTTPUnauthorized()
+
+            if api_request and request.method == "POST":
+                if request.headers.get("Origin") != origin:
+                    raise web.HTTPForbidden()
+                if basic_credentials is not None and request.content_type != "application/json":
+                    raise web.HTTPUnsupportedMediaType()
+            response = await handler(request)
+        except web.HTTPException as error:
+            error.headers.update(SECURITY_HEADERS)
+            raise
+        response.headers.update(SECURITY_HEADERS)
         return response
 
     async def status(_):
@@ -289,7 +314,13 @@ def application(manager, token, command):
     app.router.add_get("/api/settings", settings)
     app.router.add_post("/api/{action}", action)
     async def static(request):
-        return web.FileResponse(ASSETS / (request.match_info.get("asset") or "index.html"))
+        asset = request.match_info.get("asset")
+        if asset:
+            return web.FileResponse(ASSETS / asset)
+        page = (ASSETS / "index.html").read_text(encoding="utf-8")
+        auth_mode = "basic" if basic_credentials is not None else "token"
+        page = page.replace('name="bridge-auth" content="token"', f'name="bridge-auth" content="{auth_mode}"')
+        return web.Response(text=page, content_type="text/html")
 
     app.router.add_get("/", static)
     app.router.add_get(r"/{asset:app\.js|style\.css}", static)
@@ -333,14 +364,22 @@ async def serve(home: Path):
     run_dir = private_directory(private_directory(home) / "run")
     with directory_lock(run_dir, "admin.lock"):
         manager = Manager(home, stopping)
+        raw = read_yaml(manager.path) if manager.path.exists() else {}
+        if not isinstance(raw, dict):
+            raise ValueError("配置文件的顶层必须是映射。")
+        try:
+            config = AdminConfig.model_validate(raw.get("admin", {}))
+        except ValidationError as error:
+            raise ValueError(f"管理端配置无效：{error_message(error)}") from None
         token = secrets.token_urlsafe(32)
-        runner = web.AppRunner(application(manager, token, login_command(home)), access_log=None)
+        runner = web.AppRunner(application(manager, token, login_command(home), config), access_log=None)
         await runner.setup()
         endpoint = run_dir / "admin.json"
         try:
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
+            await web.TCPSite(runner, "127.0.0.1", config.port).start()
             port = runner.addresses[0][1]
-            atomic_write(endpoint, lambda handle: json.dump({"port": port, "token": token}, handle))
+            info = {"port": port, "auth": "basic"} if config.password is not None else {"port": port, "token": token}
+            atomic_write(endpoint, lambda handle: json.dump(info, handle))
             async with asyncio.TaskGroup() as tasks:
                 resume = tasks.create_task(manager.resume())
                 await stopping.wait()
