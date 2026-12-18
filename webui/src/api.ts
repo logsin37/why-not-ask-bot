@@ -4,10 +4,12 @@ import type {
   DashboardData,
   Page,
   RecordFilters,
+  ReplyStylePreview,
   ReviewDetail,
   ReviewFilter,
   ReviewRow,
   ReviewerDetail,
+  ReviewerPromptPreview,
   ReviewerRow,
   SessionDetail,
   SessionFilter,
@@ -118,7 +120,9 @@ export const api = {
   sessions: (query: PageQuery & SessionFilter, options?: RequestOptions) =>
     request<Page<SessionRow>>('/sessions', { ...options, query }),
   bot: (id: string, options?: RequestOptions) => request<BotDetail>(`/bots/${segment(id)}`, options),
+  replyStyle: (id: string, options?: RequestOptions) => request<ReplyStylePreview>(`/bots/${segment(id)}/reply-style`, options),
   reviewer: (id: string, options?: RequestOptions) => request<ReviewerDetail>(`/reviewers/${segment(id)}`, options),
+  reviewerPrompt: (id: string, options?: RequestOptions) => request<ReviewerPromptPreview>(`/reviewers/${segment(id)}/prompt`, options),
   review: (id: number | string, options?: RequestOptions) => request<ReviewDetail>(`/reviews/${segment(id)}`, options),
   session: (id: string, query: PageQuery, options?: RequestOptions) =>
     request<SessionDetail>(`/sessions/${segment(id)}`, { ...options, query }),

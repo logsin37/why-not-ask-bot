@@ -4,8 +4,9 @@ import type { Columns } from '../types';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { DetailDrawer, detailPlaceholder } from '../components/DetailDrawer';
-import { DESCRIPTION_STYLES, TEXT_BLOCK_STYLE } from '../components/ConfigView';
+import { DESCRIPTION_STYLES } from '../components/ConfigView';
 import { LoadError, PageHeader, RecordLink, RefreshButton } from '../components/layout';
+import { MarkdownBlock } from '../components/Markdown';
 import { ChatTypeTag, DeliveryTag, TaskStateTag } from '../components/Tags';
 import { formatDateTime, isPlainObject, toCount } from '../format';
 import { DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, pageCount, readFilter, useDrawerSelection, useRequest } from '../hooks';
@@ -18,7 +19,7 @@ const { Text } = Typography;
 
 const COLUMNS = (open: (row: SessionRow) => void): Columns<SessionRow> => [
   {
-    title: '会话',
+    title: '会话标识',
     dataIndex: 'session_id',
     render: (_: unknown, row: SessionRow) => (
       <RecordLink onClick={() => open(row)} title="查看会话任务">
@@ -26,34 +27,16 @@ const COLUMNS = (open: (row: SessionRow) => void): Columns<SessionRow> => [
       </RecordLink>
     ),
   },
-  { title: '渠道', dataIndex: 'channel', render: (value: string) => channelLabel(value) },
+  { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string) => value || '—' },
-  { title: '类型', dataIndex: 'chat_type', render: (value: string) => <ChatTypeTag chatType={value} /> },
+  { title: '会话类型', dataIndex: 'chat_type', render: (value: string) => <ChatTypeTag chatType={value} /> },
   { title: '会话 ID', dataIndex: 'chat_id', ellipsis: true, render: (value: string) => value || '—' },
   { title: '任务数', dataIndex: 'task_count', align: 'end', render: (value: number) => toCount(value) },
-  { title: '最近活动', dataIndex: 'last_activity', render: (value: number) => formatDateTime(value) },
+  { title: '最近活动', dataIndex: 'last_activity', render: (value: number | null) => formatDateTime(value) },
 ];
 
 const CHAT_TYPE_OPTIONS = Object.entries(CHAT_TYPE_LABELS).map(([value, label]) => ({ value, label }));
 const resetFilters = { channel: undefined, account_id: undefined, chat_type: undefined, page: undefined };
-
-function TextField({ label, value, empty }: { label: string; value: string | null | undefined; empty: string }) {
-  return (
-    <div style={{ marginTop: 12 }}>
-      <Flex align="center" justify="space-between" gap="small" style={{ marginBottom: 4 }}>
-        <Text type="secondary">{label}</Text>
-        {value ? <Text copyable={{ text: value }} style={{ fontSize: 12 }} /> : null}
-      </Flex>
-      {value ? (
-        <pre className="text-block" style={TEXT_BLOCK_STYLE} tabIndex={0}>
-          {value}
-        </pre>
-      ) : (
-        <Text type="secondary">{empty}</Text>
-      )}
-    </div>
-  );
-}
 
 function Deliveries({ deliveries }: { deliveries: Delivery[] | null | undefined }) {
   if (!deliveries || deliveries.length === 0) {
@@ -80,9 +63,13 @@ function Deliveries({ deliveries }: { deliveries: Delivery[] | null | undefined 
 function TaskBody({ task }: { task: SessionTask }) {
   return (
     <div>
-      <TextField label="委托内容" value={task.request_text} empty="无" />
-      <TextField label="结果" value={task.result} empty="暂无结果（任务可能仍在执行或已失败）" />
-      {task.detail ? <TextField label="详情（失败原因或补充说明）" value={task.detail} empty="无" /> : null}
+      <MarkdownBlock label="委托内容" source={task.request_text} empty="无" />
+      <MarkdownBlock
+        label="结果"
+        source={task.result}
+        empty="暂无结果（任务可能仍在执行或已失败）"
+      />
+      {task.detail && <MarkdownBlock label="详情（失败原因或补充说明）" source={task.detail} />}
       <Deliveries deliveries={task.deliveries} />
     </div>
   );
@@ -134,6 +121,20 @@ function SessionView({
           { key: 'type', label: '会话类型', children: <ChatTypeTag chatType={detail.chat_type} /> },
           { key: 'chat', label: '会话 ID', children: <Text copyable={{ text: detail.chat_id }}>{detail.chat_id || '—'}</Text> },
           { key: 'session', label: '会话标识', children: <Text copyable={{ text: detail.session_id }}>{detail.session_id}</Text> },
+          {
+            key: 'workspace',
+            label: '工作区路径',
+            children: detail.workspace_path ? (
+              <Flex vertical gap={4}>
+                <Text className="mono" copyable={{ text: detail.workspace_path }} style={{ wordBreak: 'break-all' }}>
+                  {detail.workspace_path}
+                </Text>
+                {detail.workspace_path_source === 'configured' && <Text type="secondary">按当前数据目录推算</Text>}
+              </Flex>
+            ) : (
+              <Text type="secondary">—（未记录）</Text>
+            ),
+          },
           { key: 'count', label: '任务数', children: toCount(detail.task_count) },
           { key: 'activity', label: '最近活动', children: formatDateTime(detail.last_activity) },
         ]}
@@ -170,7 +171,7 @@ function SessionView({
         )}
       </Spin>
       <Text type="secondary" style={{ display: 'block', marginTop: 8, fontSize: 12 }}>
-        结果按原始文本展示，不渲染 Markdown 或 HTML。
+        委托和结果按 Markdown 展示；“复制原文”保留原始格式。
       </Text>
     </>
   );

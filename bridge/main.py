@@ -148,7 +148,8 @@ def opencode_client(config):
 @asynccontextmanager
 async def bridge_runtime(config, store, key, secrets):
     async with classifier_client(config, key) as client:
-        reviewer = Reviewer(client, config.classifier, store)
+        password = config.admin.password.get_secret_value() if config.admin.password else ""
+        reviewer = Reviewer(client, config.classifier, store, credentials=(password, *secrets.values()))
         bridge = Bridge(config, store, reviewer, opencode_client(config))
         channels = {account.id: WeCom(account, secrets[account.id], bridge.receive)
                     for account in bridge.accounts.values()}

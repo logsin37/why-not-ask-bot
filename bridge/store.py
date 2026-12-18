@@ -36,10 +36,17 @@ CREATE TABLE IF NOT EXISTS review_calls (
     outcome TEXT NOT NULL CHECK(outcome IN ('started', 'allow', 'block', 'error'))
 );
 CREATE INDEX IF NOT EXISTS review_calls_inbox ON review_calls(inbox_seq, id);
+CREATE TABLE IF NOT EXISTS review_payloads (
+    review_id INTEGER PRIMARY KEY REFERENCES review_calls(id),
+    request_json TEXT NOT NULL, provider_response_json TEXT
+);
 CREATE TABLE IF NOT EXISTS chats (
     account_id TEXT NOT NULL REFERENCES accounts(id), chat_type TEXT NOT NULL,
     chat_id TEXT NOT NULL, chat_key TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL UNIQUE,
     owner TEXT NOT NULL, PRIMARY KEY(account_id, chat_type, chat_id)
+);
+CREATE TABLE IF NOT EXISTS session_workspaces (
+    session_id TEXT PRIMARY KEY REFERENCES chats(session_id), directory TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tasks (
     seq INTEGER PRIMARY KEY REFERENCES inbox(seq), id TEXT NOT NULL UNIQUE,
@@ -135,22 +142,29 @@ class Store:
         return self.db.execute("SELECT * FROM inbox WHERE account_id=? AND processed=0 ORDER BY seq LIMIT 100",
                                (account_id,)).fetchall()
 
-    def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict) -> int:
+    def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict, *, payload: dict) -> int:
         with self.db:
             result = self.db.execute("""
                 INSERT INTO review_calls(inbox_seq,model,prompt_sha256,request_options,started,outcome)
                 VALUES (?,?,?,?,?,'started')
             """, (inbox_seq, model, prompt_sha256, json.dumps(options), time.time()))
-        return result.lastrowid
+            call_id = result.lastrowid
+            self.db.execute("INSERT INTO review_payloads(review_id, request_json) VALUES (?,?)",
+                            (call_id, json.dumps(payload, ensure_ascii=False)))
+        return call_id
 
     def finish_review(self, call_id: int, outcome: str, reason_code: str, elapsed_ms: int,
-                      http_status: int | None, finish_reason: str | None, usage: dict | None, response_json: str | None):
+                      http_status: int | None, finish_reason: str | None, usage: dict | None, response_json: str | None,
+                      *, provider_response: dict | None):
         with self.db:
             self.db.execute("""
                 UPDATE review_calls SET outcome=?, reason_code=?, elapsed_ms=?, http_status=?,
                     finish_reason=?, usage_json=?, response_json=? WHERE id=?
             """, (outcome, reason_code, elapsed_ms, http_status, finish_reason,
-                  json.dumps(usage) if usage is not None else None, response_json, call_id))
+                   json.dumps(usage) if usage is not None else None, response_json, call_id))
+            if provider_response is not None:
+                self.db.execute("UPDATE review_payloads SET provider_response_json=? WHERE review_id=?",
+                                (json.dumps(provider_response), call_id))
 
     def _outbox(self, seq: int, kind: str, text: str, reply_ref: str | None = None, task_id: str | None = None):
         self.db.execute("INSERT INTO outbox(inbox_seq,kind,task_id,text,reply_ref) VALUES (?,?,?,?,?)",
@@ -184,6 +198,13 @@ class Store:
 
     def chat(self, key: tuple[str, str, str]):
         return self.db.execute("SELECT * FROM chats WHERE account_id=? AND chat_type=? AND chat_id=?", key).fetchone()
+
+    def remember_workspace(self, session_id: str, directory: Path) -> None:
+        with self.db:
+            self.db.execute("""
+                INSERT INTO session_workspaces VALUES (?,?)
+                ON CONFLICT(session_id) DO UPDATE SET directory=excluded.directory WHERE directory<>excluded.directory
+            """, (session_id, str(directory)))
 
     def task_for(self, message: InboundMessage, task_id: str, *, delegate: bool = False, by_message: bool = False):
         field = "i.message_id" if by_message else "t.id"

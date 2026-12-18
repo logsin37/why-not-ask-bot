@@ -5,6 +5,7 @@ import { api } from '../api';
 import { DetailDrawer, detailPlaceholder } from '../components/DetailDrawer';
 import { ConfigObject, ConfigSection, type FieldRenderer } from '../components/ConfigView';
 import { LoadError, PageHeader, RecordLink, RefreshButton } from '../components/layout';
+import { MarkdownPreviewButton, SourcePath } from '../components/Markdown';
 import { ConfiguredTag, ConnectionTag, EnabledTag } from '../components/Tags';
 import { isLongText, isPlainObject, isScalar } from '../format';
 import { pageCount, useDrawerSelection, useRequest } from '../hooks';
@@ -18,12 +19,36 @@ const SUMMARY_KEYS = ['id', 'channel', 'bot_id', 'enabled', 'connection', 'has_s
 // Account fields of the pre-RBAC permission format; with `access` present they are inert model defaults.
 const LEGACY_KEYS = ['default_access', 'default_permissions', 'members', 'roles', 'direct_chats', 'groups', 'targets', 'skills'];
 
-const RENDERERS: Record<string, FieldRenderer> = {
+const RENDERERS = (botId: string): Record<string, FieldRenderer> => ({
   channel: (value) => <>{channelLabel(typeof value === 'string' ? value : null)}</>,
   enabled: (value) => <EnabledTag enabled={value === true} />,
   connection: (value) => <ConnectionTag connection={String(value ?? '')} />,
   has_secret: (value) => <ConfiguredTag ok={value === true} />,
-};
+  default_reply_style_markdown_path: (value) =>
+    typeof value === 'string' && value ? (
+      <Space size={4} wrap>
+        <Text className="mono" copyable={{ text: value }} style={{ wordBreak: 'break-all' }}>
+          {value}
+        </Text>
+        <MarkdownPreviewButton
+          label="预览回复风格"
+          title={`预览回复风格 · ${botId}`}
+          load={(signal) => api.replyStyle(botId, { signal })}
+          renderMeta={(document) => <SourcePath path={document.path} />}
+          emptyText="回复风格文件为空"
+        />
+      </Space>
+    ) : (
+      <Space size={4} wrap>
+        <Text type="secondary">未配置</Text>
+        <MarkdownPreviewButton
+          label="预览回复风格"
+          load={(signal) => api.replyStyle(botId, { signal })}
+          disabledReason="未配置回复风格文件"
+        />
+      </Space>
+    ),
+});
 
 const COLUMNS = (open: (row: BotRow) => void): Columns<BotRow> => [
   {
@@ -38,8 +63,8 @@ const COLUMNS = (open: (row: BotRow) => void): Columns<BotRow> => [
   { title: '渠道', dataIndex: 'channel', render: (value: string) => channelLabel(value) },
   { title: 'BotID', dataIndex: 'bot_id', ellipsis: true, render: (value: string) => value || '—' },
   { title: '启用', dataIndex: 'enabled', render: (value: boolean) => <EnabledTag enabled={value === true} /> },
-  { title: '连接', dataIndex: 'connection', render: (value: string) => <ConnectionTag connection={value} /> },
-  { title: 'Secret', dataIndex: 'has_secret', render: (value: boolean) => <ConfiguredTag ok={value === true} /> },
+  { title: '连接状态', dataIndex: 'connection', render: (value: string) => <ConnectionTag connection={value} /> },
+  { title: 'Bot Secret', dataIndex: 'has_secret', render: (value: boolean) => <ConfiguredTag ok={value === true} /> },
 ];
 
 function ConnectionLegend() {
@@ -74,7 +99,7 @@ function BotDetailBody({ detail }: { detail: BotDetail }) {
   }
   return (
     <Flex vertical gap="middle">
-      <ConfigObject value={scalars} renderers={RENDERERS} />
+      <ConfigObject value={scalars} renderers={RENDERERS(detail.id)} />
       {usesAccess ? (
         <ConfigSection fieldKey="access" value={access} />
       ) : Object.keys(legacy).length > 0 ? (

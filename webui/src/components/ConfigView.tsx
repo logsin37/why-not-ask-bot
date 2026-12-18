@@ -94,7 +94,7 @@ interface SplitEntries {
 }
 
 /** Separates per-section error notices from displayable scalar and composite entries. */
-function splitEntries(value: Record<string, unknown>): SplitEntries {
+function splitEntries(value: Record<string, unknown>, renderers?: Record<string, FieldRenderer>): SplitEntries {
   const result: SplitEntries = { notices: [], scalars: [], blocks: [] };
   for (const [key, item] of Object.entries(value)) {
     if (key === 'error') {
@@ -105,7 +105,7 @@ function splitEntries(value: Record<string, unknown>): SplitEntries {
       pushErrors(result.notices, item);
       continue;
     }
-    (isScalar(item) && !isLongText(item) ? result.scalars : result.blocks).push([key, item]);
+    (isScalar(item) && (!isLongText(item) || renderers?.[key]) ? result.scalars : result.blocks).push([key, item]);
   }
   return result;
 }
@@ -136,7 +136,7 @@ function AccountsView({ rows }: { rows: Record<string, unknown>[] }) {
     { title: 'BotID', dataIndex: 'bot_id', ellipsis: true, render: (value: unknown) => scalarToText(value) },
     { title: '启用', dataIndex: 'enabled', render: (value: unknown) => (typeof value === 'boolean' ? <EnabledTag enabled={value} /> : '—') },
     {
-      title: 'Secret',
+      title: 'Bot Secret',
       dataIndex: 'has_secret',
       render: (value: unknown) => (typeof value === 'boolean' ? <ConfiguredTag ok={value} /> : '—'),
     },
@@ -196,7 +196,7 @@ export interface ConfigObjectProps {
 
 /** Scalars as a bordered Descriptions, composites as titled blocks underneath, errors as alerts. */
 export function ConfigObject({ value, renderers, emptyText = '未配置' }: ConfigObjectProps) {
-  const { notices, scalars, blocks } = splitEntries(value);
+  const { notices, scalars, blocks } = splitEntries(value, renderers);
   if (notices.length === 0 && scalars.length === 0 && blocks.length === 0) return <Text type="secondary">（空）</Text>;
   return (
     <Flex vertical gap="middle">

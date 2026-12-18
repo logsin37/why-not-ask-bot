@@ -10,7 +10,7 @@ from bridge.store import Store
 REVIEW_KEYS = {"id", "started", "channel", "account_id", "model", "outcome",
                "elapsed_ms", "inbox_seq", "reason_code"}
 REVIEW_DETAIL_KEYS = REVIEW_KEYS | {"http_status", "finish_reason", "usage",
-                                    "request_options", "response", "prompt_sha256"}
+                                    "request_options", "request_payload", "response", "provider_response"}
 SESSION_KEYS = {"session_id", "channel", "account_id", "chat_type", "chat_id",
                 "task_count", "last_activity"}
 TASK_KEYS = {"id", "received", "state", "model", "request_text", "result", "detail", "deliveries"}
@@ -212,8 +212,14 @@ def test_sessions_and_nested_tasks_paginate_with_per_task_deliveries(seeded_stor
     assert [item["session_id"] for item in records.sessions(1, 10, chat_type="group")["items"]] == ["ses-beta"]
     assert records.sessions(1, 10, channel="other")["total"] == 0
 
-    detail = records.session("ses-alpha", 1, 2)
-    assert set(detail) == SESSION_KEYS | {"tasks"}
+    detail = records.session("ses-alpha", 1, 2, data_root=path.parent)
+    assert set(detail) == SESSION_KEYS | {"tasks", "workspace_path", "workspace_path_source"}
+    assert detail["workspace_path"] == str(path.parent / "conversations/alpha/key-ses-alpha")
+    assert detail["workspace_path_source"] == "configured"
+    store.remember_workspace("ses-alpha", path.parent / "original-workspace")
+    recorded = records.session("ses-alpha", 1, 2, data_root=path.parent)
+    assert recorded["workspace_path"] == str(path.parent / "original-workspace")
+    assert recorded["workspace_path_source"] == "recorded"
     assert detail["task_count"] == 3 and detail["last_activity"] == 300.0
     assert detail["tasks"]["total"] == 3
     assert detail["tasks"]["page"] == 1 and detail["tasks"]["page_size"] == 2
@@ -292,6 +298,7 @@ def test_corrupt_database_raises_sqlite_error(tmp_path):
 
 def test_old_database_without_review_calls_returns_empty_review_views(seeded_store):
     store, path = seeded_store
+    store.db.execute("DROP TABLE review_payloads")
     store.db.execute("DROP TABLE review_calls")
     store.db.commit()
 
@@ -318,6 +325,7 @@ def test_public_views_do_not_expose_secrets_or_internal_fields(seeded_store):
     """)
     add_delivery(store, 1, 1, "accepted", "task-1", "sent")
     store.db.execute("UPDATE outbox SET text='OUTBOX_SECRET', reply_ref='REPLY_SECRET'")
+    store.db.execute("DROP TABLE review_payloads")  # The admin may open a pre-upgrade database before the worker runs.
     add_review(store, 1, 1, started=100, request_options={
         "model": "model-a",
         "response_format": {"type": "json_object"},
@@ -337,10 +345,11 @@ def test_public_views_do_not_expose_secrets_or_internal_fields(seeded_store):
         "model": "model-a", "response_format": {"type": "json_object"}, "timeout_seconds": 5,
     }
     assert detail["response"] == {"verdict": "allow", "reason_code": "safe"}
+    assert detail["request_payload"] is None and detail["provider_response"] is None
     assert detail["usage"] == {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
 
     session = records.session("ses-alpha", 1, 10)
-    assert set(session) == SESSION_KEYS | {"tasks"}
+    assert set(session) == SESSION_KEYS | {"tasks", "workspace_path", "workspace_path_source"}
     assert set(session["tasks"]["items"][0]) == TASK_KEYS
     assert set(session["tasks"]["items"][0]["deliveries"][0]) == {"kind", "status"}
 

@@ -1,14 +1,16 @@
-import { Button, Empty, Flex, Space, Table, Tag, Typography } from 'antd';
+import { Button, Empty, Flex, Space, Table, Typography } from 'antd';
 import type { Columns } from '../types';
 import { useEffect } from 'react';
 import { api } from '../api';
 import { DetailDrawer, detailPlaceholder } from '../components/DetailDrawer';
 import { ConfigObject, ConfigSection, ScalarValue, type FieldRenderer } from '../components/ConfigView';
 import { LoadError, PageHeader, RecordLink, RefreshButton } from '../components/layout';
+import { MarkdownPreviewButton, PromptSourceTag } from '../components/Markdown';
 import { ReviewSummary, useReviewDrawer } from '../components/ReviewDrawer';
 import { ConfiguredTag, OutcomeTag } from '../components/Tags';
 import { formatDateTime, isLongText, isPlainObject, isScalar } from '../format';
 import { pageCount, useDrawerSelection, useRequest } from '../hooks';
+import { reasonLabel } from '../labels';
 import { tablePagination, usePaging } from '../pagination';
 import type { Page, ReviewRow, ReviewerDetail, ReviewerRow } from '../types';
 
@@ -16,19 +18,40 @@ const { Text, Paragraph } = Typography;
 
 const SUMMARY_KEYS = ['id', 'name', 'model', 'base_url', 'has_key', 'timeout', 'key_env', 'custom_prompt'];
 
-const RENDERERS: Record<string, FieldRenderer> = {
+const RENDERERS = (reviewerId: string): Record<string, FieldRenderer> => ({
   has_key: (value) => <ConfiguredTag ok={value === true} />,
   custom_prompt: (value) =>
     typeof value === 'boolean' ? (
-      value ? (
-        <Tag color="blue">使用自定义提示词</Tag>
-      ) : (
-        <Tag>使用内置安全规则</Tag>
-      )
+      <Space size={4} wrap>
+        <PromptSourceTag source={value ? 'custom' : 'builtin'} />
+        <MarkdownPreviewButton
+          label="预览审核提示词"
+          load={(signal) => api.reviewerPrompt(reviewerId, { signal })}
+          renderMeta={(document) => <PromptSourceTag source={document.source} />}
+        />
+      </Space>
     ) : (
       <ScalarValue value={value} fieldKey="custom_prompt" emptyText="—" />
     ),
-};
+});
+
+function LastCallLine({ call, onOpen }: { call: ReviewRow; onOpen: () => void }) {
+  const outcome = typeof call.outcome === 'string' && call.outcome ? call.outcome : 'unknown';
+  return (
+    <Space size={4} wrap>
+      <Text>{formatDateTime(call.started)}</Text>
+      <OutcomeTag outcome={outcome} />
+      {call.reason_code ? (
+        <Text type="secondary" ellipsis style={{ maxWidth: 220 }}>
+          {reasonLabel(call.reason_code)}
+        </Text>
+      ) : null}
+      <Button type="link" size="small" onClick={onOpen}>
+        详情
+      </Button>
+    </Space>
+  );
+}
 
 const COLUMNS = (open: (row: ReviewerRow) => void, openReview: (id: number) => void): Columns<ReviewerRow> => [
   {
@@ -50,15 +73,7 @@ const COLUMNS = (open: (row: ReviewerRow) => void, openReview: (id: number) => v
     render: (value: ReviewRow | null | undefined) => {
       if (!isPlainObject(value) || typeof value.id !== 'number') return <Text type="secondary">暂无记录</Text>;
       const call = value as unknown as ReviewRow;
-      return (
-        <Space size={4} wrap>
-          <Text>{formatDateTime(call.started)}</Text>
-          <OutcomeTag outcome={call.outcome} />
-          <Button type="link" size="small" onClick={() => openReview(call.id)}>
-            详情
-          </Button>
-        </Space>
-      );
+      return <LastCallLine call={call} onOpen={() => openReview(call.id)} />;
     },
   },
 ];
@@ -92,7 +107,7 @@ function ReviewerDetailBody({ detail }: { detail: ReviewerDetail }) {
   }
   return (
     <Flex vertical gap="middle">
-      <ConfigObject value={scalars} renderers={RENDERERS} emptyText="—" />
+      <ConfigObject value={scalars} renderers={RENDERERS(detail.id)} emptyText="—" />
       {call ? <LatestCall row={detail} call={call} /> : <Text type="secondary">暂无「{detail.model}」的审核记录。</Text>}
       {others.map(([key, value]) => (
         <ConfigSection key={key} fieldKey={key} value={value} />

@@ -4,13 +4,43 @@ import asyncio
 import logging
 import os
 import sqlite3
+import stat
+from pathlib import Path
 
 from aiohttp import web
 
 from .admin_records import MAX_PAGE_SIZE, Records, REVIEW_OUTCOMES
+from .review import review_prompt
+from .service import reply_style_metadata
 
 
 log = logging.getLogger(__name__)
+STYLE_PREVIEW_MAX_BYTES = 1024 * 1024
+
+
+def read_style_preview(file_path: str) -> dict[str, str] | None:
+    metadata = reply_style_metadata(file_path)
+    if metadata is None:
+        return None
+    path = Path(file_path)
+
+    def open_file(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        with open(path, "rb", opener=open_file) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path or not os.path.samestat(info, path.lstat()):
+                return None
+            content = handle.read(STYLE_PREVIEW_MAX_BYTES + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if len(content) > STYLE_PREVIEW_MAX_BYTES:
+        raise ValueError("回复风格文件超过 1 MiB，无法在管理台预览。")
+    try:
+        return {"path": metadata["path"], "markdown": content.decode("utf-8-sig")}
+    except UnicodeError:
+        raise ValueError("回复风格文件不是有效的 UTF-8 Markdown。") from None
 
 
 def pagination(request):
@@ -93,6 +123,16 @@ def register_views(app, manager, error_message):
             return None
         return {**account.model_dump(mode="json"), **bot_row(account, manager.status())}
 
+    async def reply_style(request):
+        account_id = request.match_info["id"]
+        account = next((item for item in config().accounts if item.id == account_id), None)
+        if account is None or account.default_reply_style_markdown_path is None:
+            return web.json_response({"error": "机器人不存在或未配置回复风格文件。"}, status=404)
+        result = await asyncio.to_thread(read_style_preview, account.default_reply_style_markdown_path)
+        if result is None:
+            return web.json_response({"error": "回复风格文件不存在或不是可预览的普通文件。"}, status=404)
+        return result
+
     async def reviewer_row(settings):
         return {"id": "default", "name": "默认审核器", "model": settings.model, "base_url": settings.base_url,
                 "has_key": has_key(settings), "last_call": await asyncio.to_thread(records.latest_review, settings.model)}
@@ -108,6 +148,12 @@ def register_views(app, manager, error_message):
         current = config().classifier
         return {**await reviewer_row(current), "timeout": current.timeout,
                 "key_env": current.key_env, "custom_prompt": current.prompt is not None}
+
+    async def reviewer_prompt(request):
+        if request.match_info["id"] != "default":
+            return None
+        current = config().classifier
+        return {"source": "custom" if current.prompt is not None else "builtin", "markdown": review_prompt(current)}
 
     async def reviews(request):
         page, size = pagination(request)
@@ -125,7 +171,12 @@ def register_views(app, manager, error_message):
 
     async def session(request):
         page, size = pagination(request)
-        return await asyncio.to_thread(records.session, request.match_info["id"], page, size)
+        try:
+            data_root = config().root
+        except (OSError, ValueError):
+            # The task history and recorded workspaces remain available while repairing YAML.
+            data_root = None
+        return await asyncio.to_thread(records.session, request.match_info["id"], page, size, data_root=data_root)
 
     async def settings(_):
         settings = config()
@@ -149,12 +200,15 @@ def register_views(app, manager, error_message):
                 return web.json_response({"error": error_message(error)}, status=500)
             if result is None:
                 return web.json_response({"error": "未找到这条记录。"}, status=404)
+            if isinstance(result, web.Response):
+                return result
             return web.json_response(result)
 
         app.router.add_get("/api/" + path, respond)
 
     for path, handler in (("status", status), ("dashboard", dashboard),
                           ("bots", bots), ("bots/{id}", bot), ("reviewers", reviewers), ("reviewers/{id}", reviewer),
+                          ("bots/{id}/reply-style", reply_style), ("reviewers/{id}/prompt", reviewer_prompt),
                           ("record-filters", record_filters),
                           ("reviews", reviews), (r"reviews/{id:[0-9]{1,19}}", review),
                           ("sessions", sessions), ("sessions/{id}", session), ("system-settings", settings)):

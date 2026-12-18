@@ -188,7 +188,7 @@ npm --prefix webui run build
    systemctl --user stop why-not-ask-bot
    ```
 
-配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题查 `state/bridge.sqlite` 的 `review_calls`：`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，管理页测试的该字段为空。记录含模型、提示词摘要、请求参数、耗时、HTTP 状态、结束原因、用量和结构化结论，不重复保存聊天正文或思考过程。工具被拒绝时核对角色资源和固定规则。
+配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题可在管理台打开「Bot → 审核记录」详情，也可查 `state/bridge.sqlite` 的 `review_calls`。`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，历史管理页测试的该字段为空。自 v0.4.1 起，`review_payloads` 保存请求体（含提示词、委托和引用）与上游响应体（含上游返回的 `reasoning_content`）。写入前脱敏当前服务使用的凭据和响应中的凭据字段，请求头、响应头不入库。旧记录继续展示已有的调用参数、状态和结构化结论。工具被拒绝时核对角色资源和固定规则。
 
 #### 公网反代配置
 

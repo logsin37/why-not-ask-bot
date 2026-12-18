@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
+from .service import session_workspace
+
 REVIEW_FIELDS = ("id", "started", "channel", "account_id", "model", "outcome",
                  "elapsed_ms", "inbox_seq", "reason_code")
 SESSION_FIELDS = ("session_id", "channel", "account_id", "chat_type", "chat_id",
@@ -19,7 +21,7 @@ REVIEW_SELECT = """
     SELECT r.id, r.started, a.channel AS channel, i.account_id AS account_id,
            r.model, r.outcome, r.elapsed_ms, r.inbox_seq, r.reason_code,
            r.http_status, r.finish_reason, r.usage_json, r.request_options,
-           r.response_json, r.prompt_sha256
+           r.response_json
     FROM review_calls r
     LEFT JOIN inbox i ON i.seq = r.inbox_seq
     LEFT JOIN accounts a ON a.id = i.account_id
@@ -31,14 +33,14 @@ REVIEW_FROM = """
 """
 SESSION_SELECT = """
     SELECT c.session_id, a.channel AS channel, c.account_id AS account_id,
-           c.chat_type AS chat_type, c.chat_id AS chat_id,
+           c.chat_type AS chat_type, c.chat_id AS chat_id, c.chat_key,
            COUNT(t.id) AS task_count, MAX(i.received) AS last_activity
     FROM chats c
     LEFT JOIN accounts a ON a.id = c.account_id
     LEFT JOIN tasks t ON t.session_id = c.session_id
     LEFT JOIN inbox i ON i.seq = t.seq
 """
-SESSION_GROUP = " GROUP BY c.session_id, a.channel, c.account_id, c.chat_type, c.chat_id"
+SESSION_GROUP = " GROUP BY c.session_id, a.channel, c.account_id, c.chat_type, c.chat_id, c.chat_key"
 SESSION_ORDER = " ORDER BY last_activity DESC, c.session_id DESC"
 CHAT_COUNT = """
     SELECT COUNT(*) FROM chats c
@@ -186,6 +188,11 @@ class Records:
             if connection is None or not self._has_table(connection, "review_calls"):
                 return None
             row = connection.execute(REVIEW_SELECT + " WHERE r.id = ?", (review_id,)).fetchone()
+            payloads = None
+            if row is not None and self._has_table(connection, "review_payloads"):
+                payloads = connection.execute(
+                    "SELECT request_json, provider_response_json FROM review_payloads WHERE review_id = ?", (review_id,)
+                ).fetchone()
         if row is None:
             return None
         detail = self._review_row(row)
@@ -194,8 +201,9 @@ class Records:
             "finish_reason": row["finish_reason"],
             "usage": _usage(row["usage_json"]),
             "request_options": _request_options(row["request_options"]),
+            "request_payload": _object(payloads["request_json"]) if payloads else None,
             "response": _response(row["response_json"]),
-            "prompt_sha256": row["prompt_sha256"],
+            "provider_response": _object(payloads["provider_response_json"]) if payloads else None,
         })
         return detail
 
@@ -263,7 +271,7 @@ class Records:
             ).fetchall()
         return _page([self._session_row(row) for row in rows], total, page, page_size)
 
-    def session(self, session_id, page, page_size):
+    def session(self, session_id, page, page_size, *, data_root: Path | None = None):
         page, page_size, offset = _bounds(page, page_size)
         with self._read() as connection:
             if connection is None:
@@ -274,6 +282,16 @@ class Records:
             if row is None:
                 return None
             detail = self._session_row(row)
+            detail["workspace_path"] = None
+            detail["workspace_path_source"] = None
+            if self._has_table(connection, "session_workspaces"):
+                workspace = connection.execute("SELECT directory FROM session_workspaces WHERE session_id=?", (session_id,)).fetchone()
+                if workspace is not None:
+                    detail["workspace_path"] = workspace["directory"]
+                    detail["workspace_path_source"] = "recorded"
+            if detail["workspace_path"] is None and data_root is not None:
+                detail["workspace_path"] = str(session_workspace(data_root, row["account_id"], row["chat_key"]))
+                detail["workspace_path_source"] = "configured"
             total = connection.execute(
                 "SELECT COUNT(*) FROM tasks WHERE session_id = ?", (session_id,)
             ).fetchone()[0]

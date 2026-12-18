@@ -40,7 +40,15 @@ export interface ReviewRow {
   reason_code: string | null;
 }
 
-export type ReviewDetail = ReviewRow & Record<string, unknown>;
+export interface ReviewDetail extends ReviewRow {
+  http_status: number | null;
+  finish_reason: string | null;
+  usage: Record<string, number> | null;
+  request_options: Record<string, unknown> | null;
+  request_payload: { model: string; response_format: { type: string }; messages: Array<{ role: string; content: string }> } | null;
+  response: { verdict?: string; reason_code?: string } | null;
+  provider_response: Record<string, unknown> | null;
+}
 
 export interface ReviewerRow {
   id: string;
@@ -54,15 +62,25 @@ export interface ReviewerRow {
 
 export type ReviewerDetail = ReviewerRow & Record<string, unknown>;
 
+export interface ReplyStylePreview {
+  path: string;
+  markdown: string;
+}
+
+export interface ReviewerPromptPreview {
+  source: 'custom' | 'builtin';
+  markdown: string;
+}
+
 export interface SessionRow {
   session_id: string;
-  channel: string;
+  channel: string | null;
   account_id: string;
   chat_type: string;
   chat_id: string;
   task_count: number;
   /** Unix seconds. */
-  last_activity: number;
+  last_activity: number | null;
 }
 
 export interface Delivery {
@@ -83,6 +101,8 @@ export interface SessionTask {
 }
 
 export interface SessionDetail extends SessionRow {
+  workspace_path: string | null;
+  workspace_path_source: 'recorded' | 'configured' | null;
   tasks: Page<SessionTask>;
 }
 

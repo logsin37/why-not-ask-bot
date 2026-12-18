@@ -50,10 +50,10 @@ const JSON_STYLE: CSSProperties = {
 };
 
 /** Pretty JSON in a focusable, scrollable block; children are a plain string, so nothing is parsed as markup. */
-export function JsonBlock({ value }: { value: unknown }) {
+export function JsonBlock({ value, sanitize = true }: { value: unknown; sanitize?: boolean }) {
   return (
     <pre className="json-block" style={JSON_STYLE} tabIndex={0}>
-      {jsonText(value)}
+      {sanitize ? jsonText(value) : JSON.stringify(value, null, 2) ?? String(value)}
     </pre>
   );
 }

@@ -23,7 +23,7 @@ const COLUMNS = (open: (id: number) => void): Columns<ReviewRow> => [
       </RecordLink>
     ),
   },
-  { title: '时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
+  { title: '开始时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
   { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string | null) => value || '—' },
   { title: '模型', dataIndex: 'model', ellipsis: true, render: (value: string) => value || '—' },
@@ -68,7 +68,7 @@ export function ReviewsPage() {
     <>
       <PageHeader
         title="审核记录"
-        description="每一次安全审核调用的结论、原因与耗时，点击 ID 查看详情。"
+        description="每一次安全审核调用的结果、原因与耗时，点击 ID 查看请求与响应详情。"
         extra={<RefreshButton loading={state.loading} onClick={state.reload} />}
       />
       <Flex wrap gap="small" align="center" style={{ marginBottom: 16 }}>

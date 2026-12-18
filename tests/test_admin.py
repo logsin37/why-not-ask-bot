@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from bridge import admin
 from bridge.config import AdminConfig
 from bridge.main import state_directory, state_lock
+from bridge.review import DEFAULT_REVIEW_PROMPT, REVIEW_PROTOCOL
 from bridge.store import Store
 from start import manager_url
 
@@ -55,6 +56,41 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
             assert (await browser.post("/api/bots", json={}, headers=headers)).status == 405
             assert manager.path.read_bytes() == before
             assert not (tmp_path / "state/bridge.sqlite").exists()
+
+    asyncio.run(scenario())
+
+
+def test_markdown_preview_reads_only_configured_file_and_effective_prompt(tmp_path):
+    home = tmp_path.resolve()
+    manager = admin.Manager(home)
+    path = home / "style.md"
+    private = manager.path.with_name("private.md")
+    private.write_text("private data", encoding="utf-8")
+    raw = {"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot",
+                         "default_reply_style_markdown_path": str(path)}]}
+    manager.path.write_text(json.dumps(raw), encoding="utf-8")
+    token = {"Authorization": "Bearer preview-token"}
+    style = "/api/bots/wecom-a/reply-style"
+    prompt = "/api/reviewers/default/prompt"
+
+    async def scenario():
+        async with TestClient(TestServer(admin.application(manager, "preview-token", AdminConfig()))) as browser:
+            for route in (style, prompt):
+                assert (await browser.get(route)).status == 401
+            assert (await browser.get(style, headers=token)).status == 404
+            path.write_bytes(b"\xef\xbb\xbf# Style\r\n\r\n**Example**\r\n")
+            response = await browser.get(style, params={"path": str(private)}, headers=token)
+            assert await response.json() == {"path": path.as_posix(), "markdown": "# Style\r\n\r\n**Example**\r\n"}
+            path.write_bytes(b"\xff")
+            assert (await browser.get(style, headers=token)).status == 400
+
+            response = await browser.get(prompt, headers=token)
+            assert await response.json() == {"source": "builtin", "markdown": f"{REVIEW_PROTOCOL}\n\n{DEFAULT_REVIEW_PROMPT}"}
+            raw["classifier"] = {"prompt": "# Custom rules\n\n- First rule"}
+            manager.path.write_text(json.dumps(raw), encoding="utf-8")
+            response = await browser.get(prompt, headers=token)
+            assert await response.json() == {"source": "custom", "markdown": f"{REVIEW_PROTOCOL}\n\n{raw['classifier']['prompt']}"}
+            assert (await browser.get("/api/reviewers/unknown/prompt", headers=token)).status == 404
 
     asyncio.run(scenario())
 
@@ -203,6 +239,7 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
             sessions = await (await browser.get("/api/sessions?account_id=wecom-a", headers=headers)).json()
             assert sessions["total"] == 1 and sessions["items"][0]["session_id"] == "sesfixture"
             session = await (await browser.get("/api/sessions/sesfixture?page=1&page_size=10", headers=headers)).json()
+            assert session["workspace_path"] == str(home / "conversations/wecom-a/chat-key")
             assert session["tasks"]["items"][0]["id"] == "t-fixture"
             assert session["tasks"]["items"][0]["deliveries"] == [{"kind": "final", "status": "failed"}]
 

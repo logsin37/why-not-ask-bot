@@ -76,7 +76,7 @@ function TodayCard({ title, value, color }: { title: string; value: number; colo
 }
 
 const ERROR_COLUMNS: Columns<ReviewRow> = [
-  { title: '时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
+  { title: '开始时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
   { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string | null) => value || '—' },
   { title: '模型', dataIndex: 'model', ellipsis: true, render: (value: string) => value || '—' },
