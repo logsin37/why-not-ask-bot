@@ -1,0 +1,107 @@
+import { MenuOutlined } from '@ant-design/icons';
+import { Badge, Breadcrumb, Button, Drawer, Grid, Layout, Result, Space, Typography } from 'antd';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { request } from './api';
+import { Brand, NavMenu } from './components/NavMenu';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ReviewDrawerProvider } from './components/ReviewDrawer';
+import { useRoute } from './router';
+import { OverviewPage } from './pages/OverviewPage';
+
+const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m.BotsPage })));
+const ReviewersPage = lazy(() => import('./pages/ReviewersPage').then((m) => ({ default: m.ReviewersPage })));
+const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
+const SessionsPage = lazy(() => import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+
+type Status = { running: boolean; busy: boolean; error: string };
+
+function ServiceStatus() {
+  const [state, setState] = useState<Status>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    let pending = false;
+    const refresh = async () => {
+      if (pending || document.visibilityState !== 'visible') return;
+      pending = true;
+      try {
+        const data = await request<Status>('/status', { signal: controller.signal });
+        if (!controller.signal.aborted) {
+          setState(data);
+          setFailed(false);
+        }
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(refresh, 10000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
+  if (failed) return <Badge status="error" text="管理端失联" />;
+  if (!state) return <Badge status="default" text="正在连接" />;
+  if (state.error) return <Badge status="error" text="桥接异常" />;
+  if (state.busy) return <Badge status="processing" text="正在启动" />;
+  return <Badge status={state.running ? 'success' : 'default'} text={state.running ? '桥接运行中' : '桥接已停止'} />;
+}
+
+export function App() {
+  const route = useRoute();
+  const [mobileMenu, setMobileMenu] = useState(false);
+  const screens = Grid.useBreakpoint();
+  const mobile = !screens.lg;
+  const pages = {
+    overview: <OverviewPage />,
+    bots: <BotsPage />,
+    reviewers: <ReviewersPage />,
+    reviews: <ReviewsPage />,
+    sessions: <SessionsPage />,
+    settings: <SettingsPage />,
+    'not-found': <Result status="404" title="页面不存在" />,
+  };
+
+  return (
+    <ReviewDrawerProvider>
+      <Layout className="app-layout">
+        {!mobile && (
+          <Layout.Sider width={224} className="app-sider">
+            <Brand />
+            <NavMenu route={route} />
+          </Layout.Sider>
+        )}
+        <Drawer title="Why Not Ask Bot" placement="left" open={mobileMenu && mobile}
+          onClose={() => setMobileMenu(false)} styles={{ body: { padding: 0, background: '#001529' } }}>
+          <NavMenu route={route} onNavigate={() => setMobileMenu(false)} />
+        </Drawer>
+        <Layout className="app-main">
+          <Layout.Header className="app-header">
+            <Space>
+              {mobile && <Button type="text" icon={<MenuOutlined />} aria-label="打开菜单" onClick={() => setMobileMenu(true)} />}
+              <Breadcrumb items={[
+                { title: 'Why Not Ask Bot' },
+                ...(route.name !== 'overview' && route.name !== 'settings' ? [{ title: 'Bot' }] : []),
+                { title: route.title },
+              ]} />
+            </Space>
+            <ServiceStatus />
+          </Layout.Header>
+          <Layout.Content className="app-content">
+            <ErrorBoundary key={route.name}>
+              <Suspense fallback={<Typography.Text type="secondary">正在加载页面…</Typography.Text>}>
+                {pages[route.name]}
+              </Suspense>
+            </ErrorBoundary>
+          </Layout.Content>
+        </Layout>
+      </Layout>
+    </ReviewDrawerProvider>
+  );
+}

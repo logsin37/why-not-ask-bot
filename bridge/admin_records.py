@@ -1,0 +1,300 @@
+"""Read-only projections of bridge records for the local admin."""
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+from pathlib import Path
+
+REVIEW_FIELDS = ("id", "started", "channel", "account_id", "model", "outcome",
+                 "elapsed_ms", "inbox_seq", "reason_code")
+SESSION_FIELDS = ("session_id", "channel", "account_id", "chat_type", "chat_id",
+                  "task_count", "last_activity")
+REVIEW_OUTCOMES = ("allow", "block", "error")
+TREND_DAYS = 7
+RECENT_ERRORS = 10
+MAX_PAGE_SIZE = 100
+
+REVIEW_SELECT = """
+    SELECT r.id, r.started, a.channel AS channel, i.account_id AS account_id,
+           r.model, r.outcome, r.elapsed_ms, r.inbox_seq, r.reason_code,
+           r.http_status, r.finish_reason, r.usage_json, r.request_options,
+           r.response_json, r.prompt_sha256
+    FROM review_calls r
+    LEFT JOIN inbox i ON i.seq = r.inbox_seq
+    LEFT JOIN accounts a ON a.id = i.account_id
+"""
+REVIEW_FROM = """
+    FROM review_calls r
+    LEFT JOIN inbox i ON i.seq = r.inbox_seq
+    LEFT JOIN accounts a ON a.id = i.account_id
+"""
+SESSION_SELECT = """
+    SELECT c.session_id, a.channel AS channel, c.account_id AS account_id,
+           c.chat_type AS chat_type, c.chat_id AS chat_id,
+           COUNT(t.id) AS task_count, MAX(i.received) AS last_activity
+    FROM chats c
+    LEFT JOIN accounts a ON a.id = c.account_id
+    LEFT JOIN tasks t ON t.session_id = c.session_id
+    LEFT JOIN inbox i ON i.seq = t.seq
+"""
+SESSION_GROUP = " GROUP BY c.session_id, a.channel, c.account_id, c.chat_type, c.chat_id"
+SESSION_ORDER = " ORDER BY last_activity DESC, c.session_id DESC"
+CHAT_COUNT = """
+    SELECT COUNT(*) FROM chats c
+    LEFT JOIN accounts a ON a.id = c.account_id
+"""
+TASK_SELECT = """
+    SELECT t.id, t.seq, i.received AS received, t.state, t.model, t.request_text,
+           t.result, t.detail
+    FROM tasks t
+    LEFT JOIN inbox i ON i.seq = t.seq
+"""
+
+
+def _page(items, total, page, page_size):
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+def _bounds(page, page_size):
+    page = max(1, int(page))
+    page_size = min(max(1, int(page_size)), MAX_PAGE_SIZE)
+    return page, page_size, (page - 1) * page_size
+
+
+def _object(value):
+    if value is None:
+        return None
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _request_options(value):
+    data = _object(value)
+    if data is None:
+        return None
+    return {key: data[key] for key in ("model", "response_format", "timeout_seconds") if key in data}
+
+
+def _response(value):
+    data = _object(value)
+    if data is None:
+        return None
+    return {key: data[key] for key in ("verdict", "reason_code") if isinstance(data.get(key), str)}
+
+
+def _usage(value):
+    data = _object(value)
+    if data is None:
+        return None
+    return {key: data[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens")
+            if type(data.get(key)) is int and data[key] >= 0}
+
+
+def _local_midnight(day):
+    return datetime.combine(day, time.min).astimezone().timestamp()
+
+
+class Records:
+    """Open short-lived read-only connections so callers can use a worker thread."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    @contextmanager
+    def _read(self):
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            yield None
+            return
+        connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("BEGIN")
+            # The pre-audit schema already had accounts and chats.
+            if not self._has_table(connection, "accounts") or not self._has_table(connection, "chats"):
+                raise sqlite3.DatabaseError("状态库缺少桥接器基础表")
+            yield connection
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _has_table(connection, name):
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
+
+    def _review_where(self, channel, account_id, outcome, model):
+        clauses, args = [], []
+        for column, value in (("a.channel", channel), ("i.account_id", account_id),
+                              ("r.outcome", outcome), ("r.model", model)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                args.append(value)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), args
+
+    def _session_where(self, channel, account_id, chat_type):
+        clauses, args = [], []
+        for column, value in (("a.channel", channel), ("c.account_id", account_id),
+                              ("c.chat_type", chat_type)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                args.append(value)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), args
+
+    @staticmethod
+    def _review_row(row):
+        return {field: row[field] for field in REVIEW_FIELDS}
+
+    @staticmethod
+    def _session_row(row):
+        return {field: row[field] for field in SESSION_FIELDS}
+
+    @staticmethod
+    def _deliveries(connection, task_ids):
+        deliveries = {task_id: [] for task_id in task_ids}
+        if not task_ids:
+            return deliveries
+        placeholders = ",".join("?" for _ in task_ids)
+        rows = connection.execute(
+            f"SELECT task_id, kind, status FROM outbox WHERE task_id IN ({placeholders}) ORDER BY seq",
+            task_ids,
+        ).fetchall()
+        for row in rows:
+            deliveries[row["task_id"]].append({"kind": row["kind"], "status": row["status"]})
+        return deliveries
+
+    def reviews(self, page, page_size, *, channel=None, account_id=None, outcome=None, model=None):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "review_calls"):
+                return _page([], 0, page, page_size)
+            where, args = self._review_where(channel, account_id, outcome, model)
+            total = connection.execute("SELECT COUNT(*)" + REVIEW_FROM + where, args).fetchone()[0]
+            rows = connection.execute(
+                REVIEW_SELECT + where + " ORDER BY r.started DESC, r.id DESC LIMIT ? OFFSET ?",
+                (*args, page_size, offset),
+            ).fetchall()
+        return _page([self._review_row(row) for row in rows], total, page, page_size)
+
+    def review(self, review_id: int):
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "review_calls"):
+                return None
+            row = connection.execute(REVIEW_SELECT + " WHERE r.id = ?", (review_id,)).fetchone()
+        if row is None:
+            return None
+        detail = self._review_row(row)
+        detail.update({
+            "http_status": row["http_status"],
+            "finish_reason": row["finish_reason"],
+            "usage": _usage(row["usage_json"]),
+            "request_options": _request_options(row["request_options"]),
+            "response": _response(row["response_json"]),
+            "prompt_sha256": row["prompt_sha256"],
+        })
+        return detail
+
+    def latest_review(self, model: str | None = None):
+        where, args = self._review_where(None, None, None, model)
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "review_calls"):
+                return None
+            row = connection.execute(
+                REVIEW_SELECT + where + " ORDER BY r.started DESC, r.id DESC LIMIT 1", args
+            ).fetchone()
+        return self._review_row(row) if row is not None else None
+
+    def filter_options(self):
+        with self._read() as connection:
+            if connection is None:
+                return {"accounts": [], "models": []}
+            accounts = connection.execute("SELECT id, channel FROM accounts ORDER BY channel, id").fetchall()
+            models = []
+            if self._has_table(connection, "review_calls"):
+                models = connection.execute("SELECT DISTINCT model FROM review_calls ORDER BY model").fetchall()
+            return {"accounts": [dict(row) for row in accounts], "models": [row["model"] for row in models]}
+
+    def overview(self):
+        today = datetime.now().astimezone().date()
+        days = [today - timedelta(days=offset) for offset in range(TREND_DAYS - 1, -1, -1)]
+        counts = {day: dict.fromkeys(REVIEW_OUTCOMES, 0) for day in days}
+        trend = [{"date": day.isoformat(), **counts[day]} for day in days]
+        empty = {"today": dict.fromkeys(REVIEW_OUTCOMES, 0), "trend": trend, "recent_errors": []}
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "review_calls"):
+                return empty
+            rows = connection.execute(
+                """
+                SELECT date(started, 'unixepoch', 'localtime') AS day, outcome, COUNT(*) AS total FROM review_calls
+                WHERE started >= ? AND started < ? AND outcome IN ('allow', 'block', 'error')
+                GROUP BY day, outcome
+                """,
+                (_local_midnight(days[0]), _local_midnight(today + timedelta(days=1))),
+            ).fetchall()
+            for row in rows:
+                day = datetime.fromisoformat(row["day"]).date()
+                if day in counts:
+                    counts[day][row["outcome"]] += row["total"]
+            recent = connection.execute(
+                REVIEW_SELECT + " WHERE r.outcome = 'error' ORDER BY r.started DESC, r.id DESC LIMIT ?",
+                (RECENT_ERRORS,),
+            ).fetchall()
+        return {
+            "today": dict(counts[today]),
+            "trend": [{"date": day.isoformat(), **counts[day]} for day in days],
+            "recent_errors": [self._review_row(row) for row in recent],
+        }
+
+    def sessions(self, page, page_size, *, channel=None, account_id=None, chat_type=None):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None:
+                return _page([], 0, page, page_size)
+            where, args = self._session_where(channel, account_id, chat_type)
+            total = connection.execute(CHAT_COUNT + where, args).fetchone()[0]
+            rows = connection.execute(
+                SESSION_SELECT + where + SESSION_GROUP + SESSION_ORDER + " LIMIT ? OFFSET ?",
+                (*args, page_size, offset),
+            ).fetchall()
+        return _page([self._session_row(row) for row in rows], total, page, page_size)
+
+    def session(self, session_id, page, page_size):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None:
+                return None
+            row = connection.execute(
+                SESSION_SELECT + " WHERE c.session_id = ?" + SESSION_GROUP, (session_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            detail = self._session_row(row)
+            total = connection.execute(
+                "SELECT COUNT(*) FROM tasks WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+            tasks = connection.execute(
+                TASK_SELECT + " WHERE t.session_id = ? ORDER BY i.received DESC, t.seq DESC LIMIT ? OFFSET ?",
+                (session_id, page_size, offset),
+            ).fetchall()
+            deliveries = self._deliveries(connection, [task["id"] for task in tasks])
+        detail["tasks"] = {
+            "items": [{
+                "id": task["id"],
+                "received": task["received"],
+                "state": task["state"],
+                "model": task["model"],
+                "request_text": task["request_text"],
+                "result": task["result"],
+                "detail": task["detail"],
+                "deliveries": deliveries[task["id"]],
+            } for task in tasks],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+        return detail

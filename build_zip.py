@@ -1,6 +1,9 @@
 """Build the workstation source release without copying any local runtime files."""
 
 import argparse
+import os
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -10,12 +13,21 @@ ROOT = Path(__file__).resolve().parent
 
 
 def build(output: Path) -> Path:
+    assets = ROOT / "bridge" / "web" / "dist"
+    bundles = sorted(path for path in (assets / "assets").glob("*")
+                     if path.is_file() and path.suffix in {".js", ".css"})
+    if not (assets / "index.html").is_file() or not any(path.suffix == ".js" for path in bundles):
+        raise ValueError("缺少前端构建产物，请先运行 npm --prefix webui ci 和 npm --prefix webui run build。")
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     name = f"{project['name']}-v{project['version']}"
     files = [ROOT / name for name in ("start.py", "requirements.lock", "README.md", "pyproject.toml",
                                          "config/accounts.example.yaml", "deploy/why-not-ask-bot.service",
-                                         "bridge/web/index.html", "bridge/web/app.js", "bridge/web/style.css")]
+                                         "webui/package.json", "webui/package-lock.json", "webui/tsconfig.json",
+                                         "webui/vite.config.ts", "webui/index.html", "build_zip.py")]
+    files.extend(sorted(path for path in (ROOT / "webui" / "src").rglob("*")
+                        if path.suffix in {".ts", ".tsx", ".css"} and path.is_file()))
+    files.extend([assets / "index.html", *bundles])
     files.extend(sorted((ROOT / "bridge").glob("*.py")))
     if any(not path.is_file() or path.resolve() != path for path in files):
         raise ValueError("发布清单包含缺失的文件或符号链接。")
@@ -30,7 +42,15 @@ def build(output: Path) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="构建脱离 Git 和开发环境运行的源码 ZIP")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--build-web", action="store_true", help="先通过 npm ci 和 npm run build 构建前端")
     try:
-        print(build(parser.parse_args().output_dir))
-    except (OSError, ValueError) as error:
+        args = parser.parse_args()
+        if args.build_web:
+            npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+            if npm is None:
+                raise ValueError("构建前端需要 Node.js 和 npm。发布 ZIP 已内含产物，运行不需要 Node.js。")
+            subprocess.run([npm, "ci", "--no-fund"], cwd=ROOT / "webui", check=True)
+            subprocess.run([npm, "run", "build"], cwd=ROOT / "webui", check=True)
+        print(build(args.output_dir))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(2, f"构建失败：{error}\n")

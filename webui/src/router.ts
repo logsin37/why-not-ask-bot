@@ -1,0 +1,117 @@
+/**
+ * Minimal history router (no dependency): the known admin paths are pushed with history.pushState
+ * and rendered from popstate. List filters live in the query string and are kept with replaceState,
+ * so reloading or sharing a URL keeps the view while the back button is not flooded.
+ */
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
+
+export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'sessions' | 'settings' | 'not-found';
+
+export interface Route {
+  name: RouteName;
+  path: string;
+  title: string;
+}
+
+const ROUTES: Record<string, RouteName> = {
+  '/': 'overview',
+  '/bots': 'bots',
+  '/reviewers': 'reviewers',
+  '/reviews': 'reviews',
+  '/sessions': 'sessions',
+  '/settings': 'settings',
+};
+
+const TITLES: Record<RouteName, string> = {
+  overview: '总览',
+  bots: '机器人管理',
+  reviewers: '审核器管理',
+  reviews: '审核记录',
+  sessions: '会话记录',
+  settings: '系统设置',
+  'not-found': '页面不存在',
+};
+
+export const GROUP_OF: Record<string, string> = {
+  '/bots': 'bot',
+  '/reviewers': 'bot',
+  '/reviews': 'bot',
+  '/sessions': 'bot',
+};
+
+export function normalizePath(pathname: string): string {
+  let path = pathname.trim();
+  try {
+    path = decodeURI(path);
+  } catch {
+    // Malformed escapes: fall back to the raw path.
+  }
+  if (!path.startsWith('/')) path = `/${path}`;
+  if (path.length > 1) path = path.replace(/\/+$/, '');
+  return path || '/';
+}
+
+export function resolveRoute(pathname: string): Route {
+  const path = normalizePath(pathname);
+  const name = ROUTES[path] ?? 'not-found';
+  return { name, path, title: TITLES[name] };
+}
+
+const listeners = new Set<() => void>();
+
+function emit(): void {
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  const onPopState = () => listener();
+  window.addEventListener('popstate', onPopState);
+  return () => {
+    listeners.delete(listener);
+    window.removeEventListener('popstate', onPopState);
+  };
+}
+
+function snapshot(): string {
+  return `${window.location.pathname}${window.location.search}`;
+}
+
+export function useLocation(): string {
+  return useSyncExternalStore(subscribe, snapshot, () => '/');
+}
+
+export function navigate(to: string, { replace = false }: { replace?: boolean } = {}): void {
+  if (to === snapshot()) return;
+  window.history[replace ? 'replaceState' : 'pushState'](window.history.state, '', to);
+  emit();
+}
+
+function splitLocation(location: string): { pathname: string; search: string } {
+  const index = location.indexOf('?');
+  return index === -1 ? { pathname: location, search: '' } : { pathname: location.slice(0, index), search: location.slice(index + 1) };
+}
+
+export function useRoute(): Route {
+  const location = useLocation();
+  return useMemo(() => resolveRoute(splitLocation(location).pathname), [location]);
+}
+
+export type SearchParams = readonly [URLSearchParams, (changes: Record<string, string | number | null | undefined>) => void];
+
+/** Current query string plus an updater that rewrites it in place (replaceState). */
+export function useSearchParams(): SearchParams {
+  const location = useLocation();
+  const params = useMemo(() => new URLSearchParams(splitLocation(location).search), [location]);
+  const update = useCallback((changes: Record<string, string | number | null | undefined>) => {
+    const next = new URLSearchParams(window.location.search);
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined || value === null || value === '') next.delete(key);
+      else next.set(key, String(value));
+    }
+    const query = next.toString();
+    window.history.replaceState(window.history.state, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
+    emit();
+  }, []);
+  return [params, update] as const;
+}

@@ -1,9 +1,9 @@
 import asyncio
 import json
-import os
+import re
 import subprocess
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -14,51 +14,53 @@ from pydantic import ValidationError
 
 from bridge import admin
 from bridge.config import AdminConfig
-from bridge.main import state_lock
+from bridge.main import state_directory, state_lock
+from bridge.store import Store
 from start import manager_url
 
 
-def test_web_auth_and_config_round_trip(tmp_path, monkeypatch):
-    monkeypatch.setattr(admin, "configure_login", lambda *_: False)
-
+def test_web_token_auth_read_only_config_and_pagination(tmp_path):
     async def scenario():
-        manager = admin.Manager(tmp_path.resolve(), asyncio.Event())
-        changes = {
-            "account": {"id": "wecom-demo", "bot_id": "test-bot", "secret": "test-bot-secret", "enabled": True},
+        manager = admin.Manager(tmp_path.resolve())
+        raw = {
+            "accounts": [{"id": "wecom-demo", "bot_id": "test-bot", "secret": "test-bot-secret", "enabled": True},
+                         {"id": "wecom-disabled", "bot_id": "another-bot", "secret_env": "legacy-secret"}],
             "classifier": {"api_key": "test-classifier-key"},
         }
+        manager.path.write_text(json.dumps(raw), encoding="utf-8")
+        before = manager.path.read_bytes()
         headers = {"Authorization": "Bearer isolated-token"}
-        async with TestClient(TestServer(admin.application(manager, "isolated-token", [], AdminConfig()))) as browser:
-            origin = str(browser.make_url("/")).rstrip("/")
-            assert (await browser.get("/api/settings")).status == 401
-            assert (await browser.get("/api/settings", headers={**headers, "Host": "example.test"})).status == 403
-            assert (await browser.post("/api/save", json=changes, headers={**headers, "Origin": "https://example.test"})).status == 403
-            assert not manager.path.exists()
-            headers["Origin"] = origin
-            assert (await browser.post("/api/save", json=changes, headers=headers)).status == 200
-            config = await (await browser.get("/api/settings", headers=headers)).json()
-            assert config["accounts"][0]["has_secret"] and config["classifier"]["has_key"]
-            assert "test-bot-secret" not in json.dumps(config) and "test-classifier-key" not in json.dumps(config)
-
-            update = {"account": {**changes["account"], "enabled": False, "secret": ""}}
-            assert (await browser.post("/api/save", json=update, headers=headers)).status == 200
-            raw = manager.raw()
-            assert raw["accounts"][0]["secret"] == "test-bot-secret"
-            assert raw["accounts"][0]["access"]["default_role"] == "chat"
-            assert raw["accounts"][0]["access"]["roles"]["chat"]["resources"] == []
-            if os.name != "nt":
-                assert manager.path.stat().st_mode & 0o077 == 0
-
-            update["account"]["bot_id"] = "replacement"
-            assert (await browser.post("/api/save", json=update, headers=headers)).status == 400
-            assert manager.raw() == raw
+        async with TestClient(TestServer(admin.application(manager, "isolated-token", AdminConfig()))) as browser:
+            paths = ("status", "dashboard", "bots", "reviewers", "reviews", "sessions", "system-settings", "record-filters")
+            for path in paths:
+                assert (await browser.get("/api/" + path)).status == 401
+                assert (await browser.get("/api/" + path, headers={**headers, "Host": "example.test"})).status == 403
+                result = await browser.get("/api/" + path, headers=headers)
+                assert result.status == 200
+                text = await result.text()
+                assert not any(secret in text for secret in ("test-bot-secret", "test-classifier-key", "legacy-secret"))
+            settings = await (await browser.get("/api/system-settings", headers=headers)).json()
+            assert settings["config"]["classifier"]["has_key"]
+            assert settings["config"]["accounts"][0]["has_secret"]
+            bots = await (await browser.get("/api/bots?page=2&page_size=1", headers=headers)).json()
+            assert bots["total"] == 2 and bots["items"][0]["connection"] == "disabled"
+            bot = await (await browser.get("/api/bots/wecom-demo", headers=headers)).json()
+            assert bot["connection"] == "stopped" and "secret" not in bot
+            for query in ("page=0", "page=-1", "page=1.5", "page_size=101", "outcome=invalid"):
+                assert (await browser.get("/api/reviews?" + query, headers=headers)).status == 400
+            for path in ("bots/missing", "reviewers/missing", "reviews/1", "sessions/missing"):
+                assert (await browser.get("/api/" + path, headers=headers)).status == 404
+            for verb in ("save", "start", "stop", "exit", "login", "wecom", "classifier", "opencode"):
+                assert (await browser.post("/api/" + verb, json={}, headers=headers)).status == 404
+            assert (await browser.post("/api/bots", json={}, headers=headers)).status == 405
+            assert manager.path.read_bytes() == before
+            assert not (tmp_path / "state/bridge.sqlite").exists()
 
     asyncio.run(scenario())
 
 
-def test_web_basic_auth_protects_page_and_api(tmp_path, monkeypatch):
-    monkeypatch.setattr(admin, "configure_login", lambda *_: False)
-    manager = admin.Manager(tmp_path.resolve(), asyncio.Event())
+def test_web_basic_auth_protects_page_and_api(tmp_path):
+    manager = admin.Manager(tmp_path.resolve())
     password = "fixture-password:with-colon"
     auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
     raw = {"admin": {"port": 8765, "username": "bridge-user", "password": password,
@@ -66,9 +68,9 @@ def test_web_basic_auth_protects_page_and_api(tmp_path, monkeypatch):
     manager.path.write_text(json.dumps(raw), encoding="utf-8")
 
     async def scenario():
-        app = admin.application(manager, "unused-token", [], manager.validate_config(manager.raw()).admin)
+        app = admin.application(manager, "unused-token", manager.validate_config(manager.raw()).admin)
         async with TestClient(TestServer(app)) as browser:
-            for path in ("/", "/app.js", "/style.css", "/api/status", "/api/settings", "/unknown"):
+            for path in ("/", "/assets/anything.js", "/api/status", "/api/system-settings", "/unknown"):
                 challenge = await browser.get(path)
                 assert challenge.status == 401
                 assert challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
@@ -78,38 +80,33 @@ def test_web_basic_auth_protects_page_and_api(tmp_path, monkeypatch):
             page = await browser.get("/", headers=auth_header)
             assert page.status == 200
             assert 'name="bridge-auth" content="basic"' in await page.text()
-            assert (await browser.get("/api/settings", headers={
+            assert (await browser.get("/api/system-settings", headers={
                 "Authorization": encode_basic_auth("bridge-user", "wrong-password")
             })).status == 401
-            settings = await browser.get("/api/settings", headers=auth_header)
+            settings = await browser.get("/api/system-settings", headers=auth_header)
             assert settings.status == 200
             assert password not in await settings.text()
-            assert "admin" not in await settings.json()
-            origin = str(browser.make_url("/")).rstrip("/")
-            bad_origin = await browser.post("/api/save", json={"account": {}},
-                                            headers={**auth_header, "Origin": "https://attacker.example"})
-            assert bad_origin.status == 403
-            wrong_content_type = await browser.post("/api/save", data='{"account": {}}',
-                                                    headers={**auth_header, "Origin": origin,
-                                                             "Content-Type": "text/plain"})
-            assert wrong_content_type.status == 415
+            assert "password" not in (await settings.json())["config"]["admin"]
+            csp = page.headers["Content-Security-Policy"]
+            nonce = (await page.text()).split('name="bridge-csp-nonce" content="')[1].split('"')[0]
+            assert f"'nonce-{nonce}'" in csp and "__BRIDGE_CSP_NONCE__" not in await page.text()
+            assert "script-src 'unsafe-inline'" not in csp
 
             proxy_headers = {"Host": "bridge.example.test:8443", "Origin": "https://bridge.example.test:8443"}
             assert (await browser.get("/", headers={"Host": proxy_headers["Host"]})).status == 401
             assert (await browser.get("/", headers={"Host": "other.example.test", **auth_header})).status == 403
-            assert (await browser.post("/api/save", json={}, headers={
-                **proxy_headers, **auth_header, "Origin": "http://bridge.example.test:8443",
+            assert (await browser.get("/api/status", headers={**proxy_headers, **auth_header})).status == 200
+            assert (await browser.get("/api/status", headers={
+                **auth_header, "Host": "other.example.test", "X-Forwarded-Host": proxy_headers["Host"],
             })).status == 403
-            saved = await browser.post("/api/save", json={"opencode": {"cli": "fixture-opencode"}},
-                                       headers={**proxy_headers, **auth_header})
-            assert saved.status == 200
-            assert manager.raw()["admin"] == raw["admin"]
-            assert manager.raw()["opencode"]["cli"] == "fixture-opencode"
-            proxy_headers["Origin"] = "https://attacker.example"
-            proxy_headers["X-Forwarded-Host"] = "attacker.example"
-            assert (await browser.post("/api/save", json={}, headers={**proxy_headers, **auth_header})).status == 403
-            proxy_headers.pop("Origin")
-            assert (await browser.post("/api/save", json={}, headers={**proxy_headers, **auth_header})).status == 403
+            for route in ("/bots", "/reviewers", "/reviews", "/sessions", "/settings"):
+                assert (await browser.get(route, headers=auth_header)).status == 200
+            for url in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', await page.text()):
+                assert (await browser.get(url)).status == 401
+                asset = await browser.get(url, headers=auth_header)
+                assert asset.status == 200
+                assert (await asset.read())
+            assert (await browser.get("/assets/../admin.py", headers=auth_header)).status == 404
 
             run = tmp_path / "run"
             run.mkdir()
@@ -139,6 +136,88 @@ def test_state_lock_excludes_second_instance(tmp_path):
         pass
 
 
+def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path):
+    async def scenario():
+        manager = admin.Manager(tmp_path.resolve())
+        state = tmp_path / "state"
+        state.mkdir()
+        path = state / "bridge.sqlite"
+        path.write_bytes(b"corrupted-state-fixture")
+        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
+            for route in ("dashboard", "reviews", "sessions"):
+                result = await browser.get("/api/" + route, headers={"Authorization": "Bearer fixture-token"})
+                assert result.status == 500
+                assert "DatabaseError" in (await result.json())["error"]
+            assert path.read_bytes() == b"corrupted-state-fixture"
+
+    asyncio.run(scenario())
+
+
+def test_record_api_routes_return_historical_details_and_filters(tmp_path):
+    home = tmp_path.resolve()
+    manager = admin.Manager(home)
+    manager.path.write_text(json.dumps({
+        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True}],
+        "classifier": {"model": "historical-model", "api_key": "fixture-key"},
+    }), encoding="utf-8")
+    config = manager.validate_config(manager.raw())
+    with closing(Store(state_directory(home) / "bridge.sqlite")) as store, store.db:
+        store.register(config.accounts)
+        now = 1_800_000_000.0
+        store.db.execute("INSERT INTO inbox(seq,account_id,message_id,chat_type,chat_id,payload,received) VALUES (1,?,?,?,?,?,?)",
+                         ("wecom-a", "fixture-message", "single", "fixture-user", '{"text":"private payload"}', now))
+        store.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?)",
+                         ("wecom-a", "single", "fixture-user", "chat-key", "sesfixture", "PRIVATE_OWNER"))
+        store.db.execute("""
+            INSERT INTO tasks(seq,id,account_id,chat_type,chat_id,sender_id,decision,model,prompt_id,session_id,
+                              request_text,target_scope,write_paths,state,submitted,result,detail)
+            VALUES (1,'t-fixture','wecom-a','single','fixture-user','private-sender','{}','execution-model',
+                    'private-prompt','sesfixture','Summarize the fixture','{}','[]','succeeded',1,'Fixture result','ok')
+        """)
+        store.db.execute("""
+            INSERT INTO outbox(inbox_seq,kind,task_id,text,reply_ref,status)
+            VALUES (1,'final','t-fixture','PRIVATE_OUTBOX','PRIVATE_REPLY','failed')
+        """)
+        store.db.execute("""
+            INSERT INTO review_calls(inbox_seq,model,prompt_sha256,request_options,started,elapsed_ms,http_status,
+                                     finish_reason,usage_json,reason_code,response_json,outcome)
+            VALUES (1,'historical-model','prompt-hash','{"model":"historical-model"}',?,45,200,'stop',
+                    '{"total_tokens":8,"extra":"PRIVATE_USAGE"}','safe',
+                    '{"verdict":"allow","reason_code":"safe","extra":"PRIVATE_RESPONSE"}','allow')
+        """, (now,))
+
+    async def scenario():
+        headers = {"Authorization": "Bearer fixture-token"}
+        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
+            latest = await (await browser.get("/api/reviewers/default", headers=headers)).json()
+            assert latest["model"] == "historical-model" and latest["last_call"]["model"] == "historical-model"
+            options = await (await browser.get("/api/record-filters", headers=headers)).json()
+            assert options == {"accounts": [{"id": "wecom-a", "channel": "wecom"}], "models": ["historical-model"]}
+
+            reviews = await (await browser.get("/api/reviews?model=historical-model", headers=headers)).json()
+            assert reviews["total"] == 1 and reviews["items"][0]["account_id"] == "wecom-a"
+            detail = await (await browser.get("/api/reviews/1", headers=headers)).json()
+            assert detail["response"] == {"verdict": "allow", "reason_code": "safe"}
+            assert detail["usage"] == {"total_tokens": 8}
+
+            sessions = await (await browser.get("/api/sessions?account_id=wecom-a", headers=headers)).json()
+            assert sessions["total"] == 1 and sessions["items"][0]["session_id"] == "sesfixture"
+            session = await (await browser.get("/api/sessions/sesfixture?page=1&page_size=10", headers=headers)).json()
+            assert session["tasks"]["items"][0]["id"] == "t-fixture"
+            assert session["tasks"]["items"][0]["deliveries"] == [{"kind": "final", "status": "failed"}]
+
+            payloads = [detail, session, latest, options,
+                        await (await browser.get("/api/system-settings", headers=headers)).json()]
+            for payload in payloads:
+                encoded = json.dumps(payload)
+                for secret in ("fixture-secret", "fixture-key", "PRIVATE_OWNER", "PRIVATE_OUTBOX", "PRIVATE_REPLY",
+                               "PRIVATE_USAGE", "PRIVATE_RESPONSE", "private payload", "private-sender", "private-prompt"):
+                    assert secret not in encoded
+            assert (await browser.get("/api/reviews/1", headers={"Authorization": "Bearer bad"})).status == 401
+
+    asyncio.run(scenario())
+
+
 def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
     class OpenCode:
         async def inspect(self):
@@ -155,20 +234,23 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
     async def scenario():
         monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode())
         monkeypatch.setattr(admin, "bridge_runtime", runtime)
-        manager = admin.Manager(tmp_path.resolve(), asyncio.Event())
-        manager.save({"account": {"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True},
-                      "classifier": {"api_key": "fixture-key"},
-                      "opencode": {"default_model": "local/test"}})
+        manager = admin.Manager(tmp_path.resolve())
+        manager.path.write_text(json.dumps({"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True}],
+                       "classifier": {"api_key": "fixture-key"},
+                       "opencode": {"default_model": "local/test"}}), encoding="utf-8")
         await manager.resume()
         assert manager.worker is None  # Saving never activates a Bot.
-        await manager.start(remember=True)
+        await manager.resume(start_bridge=True)
         assert manager.worker is not None
         assert (manager.home / "state/bridge.sqlite").is_file()
+        assert not manager.resume_flag.exists()
+        manager.resume_flag.write_text("enabled\n")  # Preserve an existing v0.3 run preference.
         await manager.stop()  # Exiting the manager preserves the user's run preference.
         assert manager.worker is None
         await manager.resume()
         assert manager.worker is not None
-        await manager.stop(remember=True)
+        await manager.stop()
+        manager.resume_flag.unlink()
         await manager.resume()
         assert manager.worker is None
 
@@ -178,7 +260,7 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
 def test_data_root_defaults_to_home_and_can_be_set_independently(tmp_path):
     home = tmp_path / "app"
     work = tmp_path / "work"
-    manager = admin.Manager(home, asyncio.Event())
+    manager = admin.Manager(home)
     assert manager.validate_config(manager.raw()).root == home
     admin.atomic_write(manager.path, lambda file: file.write(f"accounts: []\ndata_root: {json.dumps(str(work))}\n"))
     config = admin.load_config(manager.path, home=home)
@@ -191,7 +273,11 @@ def test_source_zip_contains_web_assets_and_no_runtime_files(tmp_path):
                             check=True, text=True, capture_output=True)
     with ZipFile(result.stdout.strip()) as archive:
         files = {name.split("/", 1)[1] for name in archive.namelist()}
-        assert {"start.py", "requirements.lock", "bridge/web/index.html", "bridge/web/app.js"} <= files
+        assert {"start.py", "requirements.lock", "bridge/web/dist/index.html", "webui/package-lock.json"} <= files
+        assert any(name.startswith("bridge/web/dist/assets/") and name.endswith(".js") for name in files)
+        html = next(name for name in archive.namelist() if name.endswith("bridge/web/dist/index.html"))
+        for path in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', archive.read(html).decode()):
+            assert "bridge/web/dist" + path in files
         assert "config/accounts.yaml" not in files
-        assert not any(name.startswith((".git/", ".venv/")) or ".sqlite" in name for name in files)
+        assert not any(name.startswith((".git/", ".venv/")) or ".sqlite" in name or "node_modules/" in name for name in files)
         assert archive.testzip() is None

@@ -59,15 +59,15 @@ python start.py
 
 macOS / Linux 上也可以用 `python3 start.py`；Windows 上装了 Python Launcher 时可以用 `py -3 start.py`。首次运行会在解压目录创建 `.venv`，从 Python 包源安装锁定依赖。随后启动后台并打开本机管理页；再次运行会打开已有后台。`--no-browser` 只输出本机访问链接。
 
-1. 点「检测 OpenCode 并加载模型」。如果未找到 CLI，填写可执行文件的绝对路径（Windows 选官方 `opencode.exe`），再选执行模型。
-2. 填审核接口和企微账号，保存后测试连接。新账号默认只处理问答和整理。企微认证测试会短暂连接 Bot；该 Bot 已在其他机器或服务上运行时，先停掉旧实例再测试。
-3. 点「启动桥接」，等账号显示「已认证」，用企微私聊或群 `@` 发一条测试委托，核对任务编号和回复。关闭浏览器不影响后台，可在页面启停桥接或退出后台。
+管理台是只读的：**总览**显示桥接、Bot 和审核数据；**Bot** 下的机器人、审核器、审核记录和会话记录支持分页并可打开详情；**系统设置**展示当前 YAML 配置（省略项使用默认值），凭据只显示是否已配置。会话记录来自桥接器登记的会话和任务，审核记录使用调用时保存的模型 ID。
 
-管理页只监听本机 `127.0.0.1`。用 `python start.py --home ~/my-bridge` 或设置 `WNAB_HOME` 可更改应用 home，命令行参数优先。`data_root` 和高级角色在该 home 的 `config/accounts.yaml` 维护；编辑前先停止桥接。页面保存时保留已有角色和资源。不使用 systemd 时，可以在网页开启登录自启：Windows 登录项、macOS `LaunchAgent` 或 Linux 桌面自启。升级时先退出旧后台，再解压启动新版；若程序目录改变，重新注册登录启动项。
+首次配置时，先从 `config/accounts.example.yaml` 复制一份到应用 home 的 `config/accounts.yaml`，按下文填写并校验。要同时运行管理台和桥接器，先用 `python start.py --prepare` 创建环境，再用环境内的 Python 前台启动：Linux/macOS 使用 `.venv/bin/python start.py --serve --start-bridge`，Windows 使用 `.venv\Scripts\python.exe start.py --serve --start-bridge`。另开终端运行 `python start.py` 打开管理台；前台进程用 `Ctrl+C` 停止。常驻使用下方的 systemd 示例或系统进程管理器。旧版已写入的 `config/bridge-enabled` 标志仍可由 `--serve` 恢复。
+
+管理页只监听本机 `127.0.0.1`。用 `--home ~/my-bridge` 或 `WNAB_HOME` 可更改应用 home，命令行参数优先。`data_root` 和角色继续通过 `config/accounts.yaml` 管理，编辑后重启桥接器。关闭浏览器不影响后台。升级时先停止旧进程，再解压新版，保留应用 home 和原会话路径。
 
 `admin.password` 启用 HTTP Basic 登录，覆盖管理页、静态资源和 API；省略或设为 `null` 则继续使用本机管理链接里的临时令牌。通过公网 Nginx 和 FRP 访问时，按[公网反代配置](#公网反代配置)设置密码、固定端口和 HTTPS 域名。
 
-维护者在仓库根目录运行 `python3 build_zip.py` 可生成 `dist/why-not-ask-bot-v<版本>.zip`。发布 ZIP 不包含 `.venv`、真实配置或状态。Windows / macOS 已加入平台适配，实际发布前需在对应系统验证。
+维护者在仓库根目录运行 `python3 build_zip.py --build-web` 可生成 `dist/why-not-ask-bot-v<版本>.zip`。需要 Node.js 20.19+（20 系列）或 22.12+ 及 npm；同事运行发布 ZIP 时只需要 Python，不需要 Node.js。ZIP 包含 React/TypeScript 源码及 Vite 编译好的静态资源，不包含 `node_modules`、`.venv`、真实配置或状态。前端开发可在 `npm --prefix webui ci` 后执行 `npm --prefix webui run dev` 持续构建，刷新 Python 服务提供的页面即可看到修改，开发时沿用同源认证。Windows / macOS 已加入平台适配，实际发布前需在对应系统验证。
 
 #### 开发或 Linux 常驻：命令行启动
 
@@ -108,15 +108,18 @@ opencode api get /api/info
 | [`bridge/review.py`](bridge/review.py) | 安全审核规则、调用与结果校验 |
 | [`bridge/service.py`](bridge/service.py)、[`bridge/store.py`](bridge/store.py) | 任务队列、授权复查、状态和消息投递 |
 | [`bridge/opencode.py`](bridge/opencode.py) | OpenCode V2 会话、提交、中断与结果获取 |
+| [`webui/`](webui/)、[`bridge/admin_views.py`](bridge/admin_views.py)、[`bridge/admin_records.py`](bridge/admin_records.py) | React + Ant Design 管理台、只读 API 与 SQLite 查询 |
 | [`config/accounts.example.yaml`](config/accounts.example.yaml) | 带注释的可提交配置样例 |
 | [`deploy/why-not-ask-bot.service`](deploy/why-not-ask-bot.service) | systemd 用户服务参考单元 |
 
 ```sh
+npm --prefix webui ci
+npm --prefix webui run build
 .venv/bin/python -m pip install -e '.[test]'
 .venv/bin/pytest -q
 ```
 
-自动化测试覆盖策略、账号隔离、任务状态、企微适配和 ID 识别。测试通过与真实企微收发验证是两个独立结果。
+自动化测试覆盖策略、账号隔离、任务状态、企微适配、ID 识别及管理台认证、分页和发布打包。测试通过与真实企微收发验证是两个独立结果。
 
 ## 二、AI 配置与运维指南
 
@@ -176,7 +179,7 @@ opencode api get /api/info
 
    需要开机后无人登录也能运行时，确认 `loginctl show-user "$(id -un)" -p Linger` 显示 `Linger=yes`；必要时由具备权限的操作者执行 `loginctl enable-linger "$(id -un)"`。OpenCode 自身也需要能在开机后启动。若非登录终端报用户总线不可用，确认用户运行时目录和总线实际存在，然后在该用户下设置 `export XDG_RUNTIME_DIR="/run/user/$(id -u)"` 再试 `systemctl --user`。
 
-3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。在同一程序目录运行 `python3 start.py` 打开已有管理页，首次在页面启动桥接，之后服务重启时会恢复上次启停选择。看页面的企微认证状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。
+3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。
 
    ```sh
    journalctl --user -u why-not-ask-bot -n 60 --no-pager
@@ -210,7 +213,7 @@ location / {
 }
 ```
 
-`public_origin` 填浏览器实际访问的 HTTPS 源地址；使用非标准端口时写上端口。Nginx 保留原始 `Host` 和 `Origin`，桥接器会校验写请求的来源。HTTP 入口应只重定向到 HTTPS，且不要把 `Authorization` 写入网关日志。联调时确认公网页面未登录返回 `401` 和 `WWW-Authenticate`，正确登录后可以查看状态。
+`public_origin` 填浏览器实际访问的 HTTPS 源地址；使用非标准端口时写上端口。Nginx 保留原始 `Host`，桥接器校验 Host，仅提供查询接口。HTTP 入口应只重定向到 HTTPS，且不要把 `Authorization` 写入网关日志。联调时确认公网页面未登录返回 `401` 和 `WWW-Authenticate`，正确登录后可以查看状态。
 
 ### 4. 从旧布局迁移
 

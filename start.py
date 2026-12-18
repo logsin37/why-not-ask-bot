@@ -111,9 +111,12 @@ def main():
     mode.add_argument("--serve", action="store_true", help="在前台运行本地管理服务，适用于进程管理器")
     mode.add_argument("--launch", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--prepare", action="store_true", help="只创建虚拟环境并安装锁定依赖")
+    parser.add_argument("--start-bridge", action="store_true", help="随 --serve 启动桥接任务，退出由进程管理器控制")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
         parser.exit(2, "Why Not Ask Bot 需要 Python 3.11 或更新版本。\n")
+    if args.start_bridge and not args.serve:
+        parser.error("--start-bridge 必须和 --serve 一起使用")
     os.umask(0o077)
     try:
         home = resolve_home(args.home)
@@ -122,7 +125,7 @@ def main():
         elif args.serve:
             from bridge.admin import main as serve
 
-            serve(home)
+            serve(home, start_bridge=args.start_bridge)
         elif args.launch:
             launch_background(home, not args.no_browser)
         else:

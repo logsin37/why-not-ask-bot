@@ -6,7 +6,7 @@ Type=simple
 WorkingDirectory=%h/software/why-not-ask-bot
 Environment=PATH=%h/.opencode/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 UMask=0077
-ExecStart=%h/software/why-not-ask-bot/.venv/bin/python %h/software/why-not-ask-bot/start.py --serve
+ExecStart=%h/software/why-not-ask-bot/.venv/bin/python %h/software/why-not-ask-bot/start.py --serve --start-bridge
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGTERM

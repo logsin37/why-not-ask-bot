@@ -6,6 +6,8 @@
 /config/accounts.yml
 /build/
 /dist/
+/bridge/web/dist/
+/webui/node_modules/
 *.egg-info/
 __pycache__/
 .pytest_cache/

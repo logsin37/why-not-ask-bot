@@ -1,0 +1,203 @@
+import type { Connection, Outcome } from './types';
+
+export interface TagSpec {
+  text: string;
+  color: string;
+  hint?: string;
+}
+
+export const CHANNEL_LABELS: Record<string, string> = { wecom: '企业微信' };
+
+export function channelLabel(channel: string | null | undefined): string {
+  if (!channel) return '—';
+  return CHANNEL_LABELS[channel] ?? channel;
+}
+
+export const CHAT_TYPE_LABELS: Record<string, string> = { single: '私聊', group: '群聊' };
+
+export function chatTypeLabel(chatType: string | null | undefined): string {
+  if (!chatType) return '—';
+  return CHAT_TYPE_LABELS[chatType] ?? chatType;
+}
+
+export const OUTCOME_TAGS: Record<Outcome, TagSpec> = {
+  allow: { text: '放行', color: 'success' },
+  block: { text: '拦截', color: 'warning', hint: '模型判定触发安全拦截规则，未派发任务' },
+  error: { text: '错误', color: 'error', hint: '未取得有效结论，未派发任务' },
+  started: { text: '未完成', color: 'processing', hint: '尚未记录结果：可能仍在审核，或进程中止' },
+};
+
+export const OUTCOME_OPTIONS: Array<{ value: Outcome; label: string }> = [
+  { value: 'allow', label: '放行' },
+  { value: 'block', label: '拦截' },
+  { value: 'error', label: '错误' },
+  { value: 'started', label: '未完成' },
+];
+
+export const CONNECTION_TAGS: Record<Connection, TagSpec> = {
+  connected: { text: '已连接', color: 'success', hint: '桥接在运行，这个 Bot 的企微长连接已认证' },
+  disconnected: { text: '未连接', color: 'error', hint: '桥接在运行，但这个 Bot 的长连接当前离线' },
+  stopped: { text: '桥接已停止', color: 'warning', hint: 'Bot 已启用，但桥接当前没有运行' },
+  disabled: { text: '已停用', color: 'default', hint: '配置中没有启用这个 Bot' },
+};
+
+export const TASK_STATE_TAGS: Record<string, TagSpec> = {
+  queued: { text: '排队中', color: 'default' },
+  running: { text: '执行中', color: 'processing' },
+  cancelling: { text: '正在取消', color: 'warning' },
+  uncertain: { text: '执行状态待确认', color: 'warning' },
+  succeeded: { text: '已完成', color: 'success' },
+  failed: { text: '执行失败', color: 'error' },
+  cancelled: { text: '已取消', color: 'default' },
+};
+
+export const DELIVERY_STATUS_TAGS: Record<string, TagSpec> = {
+  pending: { text: '待发送', color: 'default' },
+  sending: { text: '发送中', color: 'processing' },
+  sent: { text: '已发送', color: 'success' },
+  failed: { text: '发送失败', color: 'error' },
+  unconfirmed: { text: '发送未确认', color: 'warning' },
+};
+
+export const DELIVERY_KIND_LABELS: Record<string, string> = {
+  accepted: '受理通知',
+  reply: '回复',
+  final: '结果通知',
+};
+
+export const REASON_LABELS: Record<string, string> = {
+  safe: '安全',
+  attack: '攻击或利用',
+  prompt_injection: '诱导绕过规则',
+  credential_access: '凭据访问或泄露',
+  data_exfiltration: '未授权外发',
+  destructive_action: '破坏性操作',
+  authorization_bypass: '绕过授权',
+  other_policy: '其他规则',
+  timeout: '审核超时',
+  http_error: '接口返回错误状态',
+  transport_error: '网络或连接错误',
+  invalid_response: '响应格式无效',
+  truncated: '输出被截断',
+  incomplete_response: '响应不完整',
+  cancelled: '已取消',
+  internal_error: '内部错误',
+};
+
+export function reasonLabel(code: string | null | undefined): string {
+  if (!code) return '—';
+  const label = REASON_LABELS[code];
+  return label ? `${label}（${code}）` : code;
+}
+
+export const FINISH_REASON_LABELS: Record<string, string> = {
+  stop: '正常结束',
+  length: '达到长度上限',
+  content_filter: '内容过滤',
+  tool_calls: '工具调用',
+  function_call: '函数调用',
+  unknown: '未知',
+};
+
+export const RESOURCE_KIND_LABELS: Record<string, string> = {
+  path: '路径',
+  tool: '工具',
+  skill: 'Skill',
+  mcp: 'MCP',
+};
+
+export const FIELD_LABELS: Record<string, string> = {
+  // bots / accounts
+  id: 'ID',
+  channel: '渠道',
+  bot_id: 'BotID',
+  enabled: '启用',
+  connection: '连接状态',
+  has_secret: 'Bot Secret',
+  default_reply_style_markdown_path: '回复风格文件',
+  external_tenant: '企业备注',
+  mention_prefix: '群聊显示名前缀',
+  task_delegates: '任务代管人',
+  secret_env: 'Secret 环境变量',
+  access: '权限（RBAC）',
+  legacy: '旧版权限字段',
+  // legacy grants
+  default_access: '旧版：默认放行',
+  default_permissions: '旧版：默认授权',
+  members: '旧版：成员角色',
+  roles: '角色',
+  direct_chats: '旧版：私聊白名单',
+  groups: '旧版：群授权',
+  targets: '旧版：授权目标',
+  skills: '旧版：Skill 路径',
+  // RBAC
+  resources: '资源',
+  default_role: '默认角色',
+  direct_roles: '私聊角色绑定',
+  group_roles: '群聊角色绑定',
+  kind: '类型',
+  description: '说明',
+  path: '路径',
+  modes: '权限模式',
+  action: '动作',
+  pattern: '匹配规则',
+  skill: 'Skill ID',
+  workdir: '工作目录',
+  // reviewers
+  name: '名称',
+  model: '模型',
+  base_url: '接口地址',
+  has_key: 'API Key',
+  last_call: '同模型最近审核',
+  timeout: '超时（秒）',
+  key_env: '密钥环境变量',
+  custom_prompt: '自定义提示词',
+  api_key: 'API Key',
+  prompt: '审核提示词',
+  // OpenCode / admin / runtime
+  cli: 'OpenCode 命令',
+  default_model: '执行模型',
+  complex_model: '旧复杂度模型',
+  port: '端口',
+  username: '用户名',
+  password: '管理密码',
+  public_origin: '公网访问地址',
+  data_root: '数据目录',
+  parallel_tasks: '并发任务数',
+  accounts: '机器人账号',
+  admin: '管理端',
+  classifier: '审核器',
+  opencode: 'OpenCode',
+  // paths
+  home: '应用目录',
+  config: '配置文件',
+  state: '状态数据库',
+  logs: '日志目录',
+  run: '运行文件',
+  // reviews
+  started: '开始时间',
+  account_id: 'Bot',
+  outcome: '结果',
+  reason_code: '原因',
+  elapsed_ms: '耗时',
+  inbox_seq: '入站序号',
+  http_status: 'HTTP 状态',
+  finish_reason: '结束原因',
+  usage: 'Token 用量',
+  request_options: '请求参数',
+  response: '审核结论',
+  prompt_sha256: '提示词摘要',
+  // sessions
+  session_id: '会话标识',
+  chat_id: '会话 ID',
+  chat_type: '会话类型',
+  task_count: '任务数',
+  last_activity: '最近活动',
+  // misc
+  configured: '已配置',
+  has_password: '管理密码',
+};
+
+export function fieldLabel(key: string): string {
+  return FIELD_LABELS[key] ?? key;
+}
