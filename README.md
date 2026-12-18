@@ -137,7 +137,7 @@ npm --prefix webui run build
 | --- | --- |
 | `classifier.base_url` | 填 Chat Completions 的基础地址，保留服务需要的 `/v1` 等前缀，程序会追加 `/chat/completions`。支持 HTTP 和 HTTPS；HTTP 会明文传输密钥和请求。 |
 | `classifier.model`、`api_key` | 填网关支持的审核模型 ID；非空 `api_key` 优先，否则读取 `key_env` 指定的变量。 |
-| `classifier.prompt`、`timeout` | `prompt` 可用 YAML 多行字符串替换内置安全规则；省略或填 `null` 使用内置规则。程序固定校验放行/拦截 JSON。请求不指定思考强度或输出 token 预算，沿用服务默认；`timeout` 仍限制单次调用用时。 |
+| `classifier.prompt`、`timeout` | `prompt` 可用 YAML 多行字符串替换内置安全规则；省略或填 `null` 使用内置规则。程序固定校验放行/拦截 JSON；内置规则的拦截结论还会记录不超过 50 个字符的中文 `reason`，仅管理台展示，企微回执不包含原因。请求不指定思考强度或输出 token 预算，沿用服务默认；`timeout` 仍限制单次调用用时。 |
 | `opencode.cli`、`default_model` | 填本机 CLI 名称或绝对路径，以及该 OpenCode 服务实际可用的 `provider/model[#variant]`。新任务统一使用该执行模型；旧 `complex_model` 字段可保留。 |
 | `accounts[].id`、`channel`、`bot_id` | `id` 是桥接器内部稳定 ID；`channel` 填 `wecom`；`bot_id` 填企微智能机器人长连接页面的 BotID。只换同一个 Bot 的 Secret 时保留 `id`；接入不同 Bot 时使用新 `id`。 |
 | `accounts[].secret`、`enabled` | 本地 `secret` 优先。需要从环境读取时将其设为 `null`，并写 `secret_env: "env:WECOM_BOT_A_SECRET"`。旧格式的 `secret_env` 会在同名变量存在时取其值，否则按明文使用。配置齐备后再设 `enabled: true`。 |

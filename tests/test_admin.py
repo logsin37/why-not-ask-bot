@@ -85,7 +85,7 @@ def test_markdown_preview_reads_only_configured_file_and_effective_prompt(tmp_pa
             assert (await browser.get(style, headers=token)).status == 400
 
             response = await browser.get(prompt, headers=token)
-            assert await response.json() == {"source": "builtin", "markdown": f"{REVIEW_PROTOCOL}\n\n{DEFAULT_REVIEW_PROMPT}"}
+            assert await response.json() == {"source": "builtin", "markdown": DEFAULT_REVIEW_PROMPT}
             raw["classifier"] = {"prompt": "# Custom rules\n\n- First rule"}
             manager.path.write_text(json.dumps(raw), encoding="utf-8")
             response = await browser.get(prompt, headers=token)

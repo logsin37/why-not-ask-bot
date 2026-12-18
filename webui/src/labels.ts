@@ -71,6 +71,7 @@ export const REASON_LABELS: Record<string, string> = {
   prompt_injection: '诱导绕过规则',
   credential_access: '凭据访问或泄露',
   data_exfiltration: '未授权外发',
+  infrastructure_tampering: '基础设施篡改',
   destructive_action: '破坏性操作',
   authorization_bypass: '绕过授权',
   other_policy: '其他规则',

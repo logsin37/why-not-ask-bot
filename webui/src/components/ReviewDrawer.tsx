@@ -6,7 +6,7 @@ import { FINISH_REASON_LABELS, channelLabel, reasonLabel } from '../labels';
 import { useRequest } from '../hooks';
 import type { Outcome, ReviewRow } from '../types';
 import { detailPlaceholder } from './DetailDrawer';
-import { ConfigObject, type FieldRenderer } from './ConfigView';
+import { ConfigObject, TextBlock, type FieldRenderer } from './ConfigView';
 import { JsonBlock } from './JsonView';
 import { OutcomeTag } from './Tags';
 
@@ -143,6 +143,7 @@ function ReviewDetailBody({ id }: { id: number | string }) {
   if (placeholder) return placeholder;
   const detail = state.data!;
   const { http_status, finish_reason, usage, request_options, response, request_payload, provider_response } = detail;
+  const blockReason = response?.verdict === 'block' && typeof response.reason === 'string' ? response.reason : null;
   const conclusion =
     isPlainObject(response) && typeof response.verdict === 'string'
       ? { outcome: response.verdict, reason_code: typeof response.reason_code === 'string' ? response.reason_code : null }
@@ -181,6 +182,11 @@ function ReviewDetailBody({ id }: { id: number | string }) {
             <Text type="secondary">{emptyConclusionText(detail.outcome)}</Text>
           )}
         </AuditField>
+        {blockReason && (
+          <AuditField title="拦截说明">
+            <TextBlock value={blockReason} />
+          </AuditField>
+        )}
         {Object.keys(callStatus).length > 0 && (
           <AuditField title="调用状态">
             <ConfigObject value={callStatus} renderers={CALL_RENDERERS} emptyText="—" />

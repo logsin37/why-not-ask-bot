@@ -85,7 +85,10 @@ def _response(value):
     data = _object(value)
     if data is None:
         return None
-    return {key: data[key] for key in ("verdict", "reason_code") if isinstance(data.get(key), str)}
+    response = {key: data[key] for key in ("verdict", "reason_code") if isinstance(data.get(key), str)}
+    if data.get("verdict") == "block" and isinstance(data.get("reason"), str):
+        response["reason"] = data["reason"]
+    return response
 
 
 def _usage(value):

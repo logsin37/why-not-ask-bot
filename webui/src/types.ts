@@ -46,7 +46,7 @@ export interface ReviewDetail extends ReviewRow {
   usage: Record<string, number> | null;
   request_options: Record<string, unknown> | null;
   request_payload: { model: string; response_format: { type: string }; messages: Array<{ role: string; content: string }> } | null;
-  response: { verdict?: string; reason_code?: string } | null;
+  response: { verdict?: string; reason_code?: string; reason?: string } | null;
   provider_response: Record<string, unknown> | null;
 }
 

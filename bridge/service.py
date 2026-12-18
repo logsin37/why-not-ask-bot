@@ -154,7 +154,7 @@ class Bridge:
             self.store.close_inbox(seq, "review_error", "安全审核暂未完成，请稍后重试。", message.reply_ref)
             return
         if review.verdict == "block":
-            self.store.close_inbox(seq, "review_blocked", "委托未通过安全审核。", message.reply_ref)
+            self.store.close_inbox(seq, "review_blocked", "您的请求未通过安全校验，拒绝执行。", message.reply_ref)
             return
         scope = execution_scope(account, message, self.store)
         if scope is None:
