@@ -51,6 +51,16 @@ def execution_scope(account: Account, message: InboundMessage, store: "Store") -
     return ResourceDecision(resources=sorted(role.resources), reason_code="configured")
 
 
+def identity_directories(account: Account) -> tuple[Path, ...]:
+    """企微身份 CLI 的授权目录与桥接私有目录同样拒绝读写，避免被较宽的资源路径重新开放。"""
+    identity = account.wecom_identity
+    if identity is None:
+        return ()
+    path = Path(identity.config_dir)
+    resolved = path.resolve()
+    return (path,) if resolved == path else (path, resolved)
+
+
 def make_permissions(account: Account, decision: ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
                      app_home: Path = DEFAULT_HOME, config_file: Path | None = None,
@@ -136,4 +146,8 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
     for action in ("read", "edit", "apply_patch"):
         for resource in (".env", "*/.env", ".env.*", "*/.env.*", ".git", "*/.git", ".git/*", "*/.git/*"):
             add(action, resource, "deny")
+    # 放在全部放行规则之后：会话目录、产物目录的 read/edit 放行不能覆盖对授权目录的拒绝。
+    for path in identity_directories(account):
+        for action in ("read", "edit", "apply_patch", "external_directory"):
+            path_rules(action, path, "deny")
     return rules

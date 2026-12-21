@@ -516,7 +516,8 @@ class WeCom:
         return InboundMessage(account_id=account, message_id=message_id, chat_type=chat_type, chat_id=chat_id,
                               sender_id=sender, text=content, reply_ref=reply_ref,
                               quote_text=_quote_text(body.get("quote")), has_images=sources is not None,
-                              image_sources=sources)
+                              image_sources=sources,
+                              is_plain_text_message=body["msgtype"] == "text" and "quote" not in body)
 
     def _strip_mention(self, text: str) -> str:
         """去掉群消息开头 @机器人 的展示前缀，其他位置的 @ 不动。

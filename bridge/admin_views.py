@@ -169,6 +169,11 @@ def register_views(app, manager, error_message):
         return await asyncio.to_thread(records.sessions, page, size,
                                        **filters(request, "channel", "account_id", "chat_type"))
 
+    async def im_users(request):
+        page, size = pagination(request)
+        return await asyncio.to_thread(records.im_users, page, size,
+                                       **filters(request, "channel", "account_id", "q"))
+
     async def session(request):
         page, size = pagination(request)
         try:
@@ -211,5 +216,6 @@ def register_views(app, manager, error_message):
                           ("bots/{id}/reply-style", reply_style), ("reviewers/{id}/prompt", reviewer_prompt),
                           ("record-filters", record_filters),
                           ("reviews", reviews), (r"reviews/{id:[0-9]{1,19}}", review),
-                          ("sessions", sessions), ("sessions/{id}", session), ("system-settings", settings)):
+                          ("sessions", sessions), ("sessions/{id}", session), ("im-users", im_users),
+                          ("system-settings", settings)):
         route(path, handler)

@@ -52,6 +52,28 @@ TASK_SELECT = """
     FROM tasks t
     LEFT JOIN inbox i ON i.seq = t.seq
 """
+IM_USER_FIELDS = ("channel", "account_id", "sender_id", "name", "alias", "departments",
+                  "position", "verified_at", "refreshed_at")
+IM_USER_SELECT = """
+    SELECT a.channel AS channel, u.account_id AS account_id, u.sender_id AS sender_id,
+           u.name AS name, u.alias AS alias, u.departments AS departments,
+           u.position AS position, u.verified_at AS verified_at, u.refreshed_at AS refreshed_at
+    FROM im_users u
+    LEFT JOIN accounts a ON a.id = u.account_id
+"""
+IM_USER_FROM = """
+    FROM im_users u
+    LEFT JOIN accounts a ON a.id = u.account_id
+"""
+IM_USER_ORDER = " ORDER BY u.account_id, u.sender_id"
+# Substring search over name, alias, sender ID and the decoded department names, so the
+# match does not depend on how the JSON text was escaped. Invalid JSON reads as no departments.
+IM_USER_SEARCH = r"""(
+    u.name LIKE ? ESCAPE '\' OR u.alias LIKE ? ESCAPE '\' OR u.sender_id LIKE ? ESCAPE '\'
+    OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(u.departments)
+                                           THEN u.departments ELSE '[]' END) d
+               WHERE d.value LIKE ? ESCAPE '\')
+)"""
 
 
 def _page(items, total, page, page_size):
@@ -97,6 +119,23 @@ def _usage(value):
         return None
     return {key: data[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens")
             if type(data.get(key)) is int and data[key] >= 0}
+
+
+def _strings(value):
+    """A stored JSON array of strings; anything else reads as empty instead of failing the page."""
+    if value is None:
+        return []
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in data if isinstance(item, str)] if isinstance(data, list) else []
+
+
+def _contains(value):
+    """LIKE pattern for a literal substring: %, _ and the escape character lose their meaning."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 def _local_midnight(day):
@@ -158,6 +197,23 @@ class Records:
     @staticmethod
     def _session_row(row):
         return {field: row[field] for field in SESSION_FIELDS}
+
+    @staticmethod
+    def _im_user_row(row):
+        item = {field: row[field] for field in IM_USER_FIELDS}
+        item["departments"] = _strings(row["departments"])
+        return item
+
+    def _im_user_where(self, channel, account_id, query):
+        clauses, args = [], []
+        for column, value in (("a.channel", channel), ("u.account_id", account_id)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                args.append(value)
+        if query:
+            clauses.append(IM_USER_SEARCH)
+            args.extend([_contains(query)] * 4)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), args
 
     @staticmethod
     def _deliveries(connection, task_ids):
@@ -273,6 +329,20 @@ class Records:
                 (*args, page_size, offset),
             ).fetchall()
         return _page([self._session_row(row) for row in rows], total, page, page_size)
+
+    def im_users(self, page, page_size, *, channel=None, account_id=None, q=None):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            # Databases written before the table existed have nothing to list.
+            if connection is None or not self._has_table(connection, "im_users"):
+                return _page([], 0, page, page_size)
+            where, args = self._im_user_where(channel, account_id, q.strip() if q else None)
+            total = connection.execute("SELECT COUNT(*)" + IM_USER_FROM + where, args).fetchone()[0]
+            rows = connection.execute(
+                IM_USER_SELECT + where + IM_USER_ORDER + " LIMIT ? OFFSET ?",
+                (*args, page_size, offset),
+            ).fetchall()
+        return _page([self._im_user_row(row) for row in rows], total, page, page_size)
 
     def session(self, session_id, page, page_size, *, data_root: Path | None = None):
         page, page_size, offset = _bounds(page, page_size)

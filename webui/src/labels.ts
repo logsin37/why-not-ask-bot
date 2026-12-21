@@ -119,6 +119,8 @@ export const FIELD_LABELS: Record<string, string> = {
   external_tenant: '企业备注',
   mention_prefix: '群聊显示名前缀',
   task_delegates: '任务代管人',
+  user_names: '发言人显示名',
+  group_names: '群聊显示名',
   secret_env: 'Secret 环境变量',
   access: '权限（RBAC）',
   // RBAC

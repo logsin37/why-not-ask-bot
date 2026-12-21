@@ -4,6 +4,7 @@ import {
   RobotOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
+  TeamOutlined,
   WechatWorkOutlined,
 } from '@ant-design/icons';
 import { Menu, Typography } from 'antd';
@@ -26,6 +27,7 @@ export const NAV_ITEMS: MenuProps['items'] = [
       { key: '/reviewers', icon: <SafetyCertificateOutlined />, label: '审核器管理' },
       { key: '/reviews', icon: <AuditOutlined />, label: '审核记录' },
       { key: '/sessions', icon: <RobotOutlined />, label: '会话记录' },
+      { key: '/im-users', icon: <TeamOutlined />, label: 'IM 用户' },
     ],
   },
   { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },

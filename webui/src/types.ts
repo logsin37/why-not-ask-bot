@@ -88,6 +88,23 @@ export interface Delivery {
   status: string;
 }
 
+/** One verified IM sender as recorded per bridge account. Text fields are plain strings, never HTML. */
+export interface ImUserRow {
+  channel: string | null;
+  /** Bridge account ID. */
+  account_id: string;
+  /** Sender ID from the channel callback. */
+  sender_id: string;
+  name: string | null;
+  alias: string | null;
+  departments: string[];
+  position: string | null;
+  /** Unix seconds; the first time this sender was verified. */
+  verified_at: number | null;
+  /** Unix seconds. */
+  refreshed_at: number | null;
+}
+
 export interface SessionTask {
   id: string;
   /** Unix seconds. */
@@ -149,4 +166,11 @@ export interface SessionFilter {
   channel?: string;
   account_id?: string;
   chat_type?: string;
+}
+
+export interface ImUserFilter {
+  channel?: string;
+  account_id?: string;
+  /** Substring of the name or alias. */
+  q?: string;
 }

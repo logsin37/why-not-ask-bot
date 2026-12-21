@@ -36,6 +36,12 @@ accounts:
     mention_prefix: null # 可选。显示名带空格时填完整前缀，例如 "@协作 助手"。
     # default_reply_style_markdown_path: "~/.wnab/default_reply_style.md" # 仅本 Bot，文件缺失时忽略。
     task_delegates: [] # 可选。允许代查、续接或取消原会话他人任务的 userid。
+    # user_names: {"回调中的 userid": "张三"} # 可选，私聊和群聊中的发言人显示名。
+    # group_names: {"回调中的 chatid": "项目群"} # 可选，群聊显示名。
+    # 首次登记门禁：未知发言人先发送【userInit:你的企微姓名】，桥接器用当前 Bot 的 wecom-cli 通讯录结果核验后缓存。
+    # wecom_identity:
+    #   cli: "wecom-cli" # 也可填绝对路径；systemd 环境建议填绝对路径。
+    #   config_dir: "~/.config/wecom" # wecom-cli 授权配置目录，必须是本机现有目录。
 
     access:
       # 1. 定义资源。下面的名字（calculator、repo-files、repo-switch 等）可以自定义。

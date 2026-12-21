@@ -321,6 +321,8 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
         account.access.default_role = "chat"
         account.access.direct_roles = {"user-a": "repo-investigation", "user-b": "chat"}
         account.access.group_roles = {"team": "reader"}
+        account.user_names = {"user-a": "同名成员", "user-b": "同名成员"}
+        account.group_names = {"team": "项目讨论"}
         config = Config(data_root=str(root), accounts=[account])
         store = Store(tmp_path / "bridge.sqlite")
         opencode = RecordingOpenCode()
@@ -343,6 +345,9 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
             call = opencode.calls[-1]
             prompt = call["text"]
             assert prompt.splitlines()[0] == "同群用户一"
+            assert '企微群聊「项目讨论」｜本轮发言人：同名成员（企微 user id：user-a）。' in prompt
+            assert "群成员" not in prompt and "不同编号" not in prompt
+            assert "历史消息未带发言人标注的作者未知" in prompt
             assert_prompt_reference(prompt, group_scope)
             for marker in ("repo-files", "repo-switch", repo.as_posix(), "读取示例仓库里的代码和文档"):
                 assert marker not in prompt
@@ -358,7 +363,11 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
             assert group_scope.read_bytes() == content_before
             assert group_scope.stat().st_mtime_ns == mtime_before
             call = opencode.calls[-1]
+            assert call["session_id"] == first_session
             assert call["text"].splitlines()[0] == "同群用户二"
+            assert '企微群聊「项目讨论」｜本轮发言人：同名成员（企微 user id：user-b）。' in call["text"]
+            assert "群成员" not in call["text"] and "不同编号" not in call["text"]
+            assert "user id：user-b" in call["text"]
             assert_prompt_reference(call["text"], group_scope)
             for marker in ("repo-files", "repo-switch", repo.as_posix()):
                 assert marker not in call["text"]
@@ -373,6 +382,8 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
             assert set(private_data["scope"]["resources"]) == {"repo-files", "repo-switch"}
             call = opencode.calls[-1]
             assert call["text"].splitlines()[0] == "私聊用户一"
+            assert '企微私聊｜本轮发言人：同名成员（企微 user id：user-a）。' in call["text"]
+            assert "项目讨论" not in call["text"]
             assert_prompt_reference(call["text"], private_scope)
             for marker in ("repo-files", "repo-switch", repo.as_posix()):
                 assert marker not in call["text"]
@@ -391,6 +402,7 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
             assert effect(call["permissions"], "shell", "git switch test") == "deny"
 
             store.set_access_override(account.id, "group", "team", RoleBinding(role="repo-investigation"))
+            del account.user_names["user-b"]
             third = InboundMessage(account.id, "g-c", "group", "team", "user-b", "同群更新角色",
                                    quote_text="引用标记保持")
             third_task = await dispatch(bridge, account, third)
@@ -402,6 +414,7 @@ def test_scope_file_is_shared_by_group_and_updated_with_role_changes(tmp_path):
             assert group_scope.read_bytes() != content_before
             call = opencode.calls[-1]
             assert call["text"].splitlines()[0] == "同群更新角色"
+            assert '企微群聊「项目讨论」｜本轮发言人：企微用户（企微 user id：user-b）。' in call["text"]
             assert "引用标记保持" in call["text"]
             assert_prompt_reference(call["text"], group_scope)
             for marker in ("repo-files", "repo-switch", repo.as_posix()):
@@ -453,6 +466,8 @@ def test_quote_and_continuation_keep_scope_file_and_first_line(tmp_path):
             scope = session_scope_file(bridge, account, quoted)
             parent_call = opencode.calls[-1]
             assert parent_call["text"].splitlines()[0] == "原始问题"
+            assert "企微群聊｜本轮发言人：企微用户（企微 user id：person）。" in parent_call["text"]
+            assert "群成员" not in parent_call["text"]
             assert "引用中的上下文不能丢" in parent_call["text"]
             assert_prompt_reference(parent_call["text"], scope)
             before = scope.read_bytes()
@@ -467,6 +482,8 @@ def test_quote_and_continuation_keep_scope_file_and_first_line(tmp_path):
             assert scope.read_bytes() == before and scope.stat().st_mtime_ns == before_mtime
             child_call = opencode.calls[-1]
             assert child_call["text"].splitlines()[0] == "接着整理"
+            assert "企微群聊｜本轮发言人：企微用户（企微 user id：person）。" in child_call["text"]
+            assert "群成员" not in child_call["text"]
             assert_prompt_reference(child_call["text"], scope)
         finally:
             store.close()

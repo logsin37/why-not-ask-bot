@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .domain import Account, InboundMessage, RoleBinding
+from .identity import ImProfile
 from .policy import ResourceDecision
 
 SCHEMA = """
@@ -71,6 +72,11 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status, inbox_seq, seq);
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(account_id, processed, seq);
+CREATE TABLE IF NOT EXISTS im_users (
+    account_id TEXT NOT NULL REFERENCES accounts(id), sender_id TEXT NOT NULL,
+    name TEXT NOT NULL, alias TEXT, departments TEXT NOT NULL, position TEXT,
+    verified_at REAL NOT NULL, refreshed_at REAL NOT NULL, PRIMARY KEY(account_id, sender_id)
+);
 """
 
 
@@ -141,21 +147,47 @@ class Store:
             WHERE account_id=? ORDER BY scope,external_id
         """, (account_id,)).fetchall()
 
-    def receive(self, message: InboundMessage) -> bool:
+    def receive(self, message: InboundMessage, *, images: bool = True) -> bool:
         payload = asdict(message)
         sources = payload.pop("image_sources")
         if not message.has_images:
             payload.pop("has_images")  # Keep the existing text-only payload format.
+        if message.is_plain_text_message is None:
+            payload.pop("is_plain_text_message")
+        if message.identity_registered is None:
+            payload.pop("identity_registered")
         with self.db:
             row = self.db.execute("""
                 INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received)
                 VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO NOTHING
             """, (message.account_id, message.message_id, message.chat_type, message.chat_id,
                   json.dumps(payload, ensure_ascii=False), time.time()))
-            if row.rowcount and sources:
+            # Unregistered senders only get the registration guide: keep their images out of the queue.
+            if row.rowcount and sources and images:
                 self.db.execute("INSERT INTO inbox_images(inbox_seq,sources) VALUES (?,?)",
                                 (row.lastrowid, json.dumps(sources)))
         return bool(row.rowcount)
+
+    def im_user(self, account_id: str, sender_id: str):
+        """已核实的企微身份；旧缓存长期有效，没有强制过期。"""
+        return self.db.execute("SELECT * FROM im_users WHERE account_id=? AND sender_id=?",
+                               (account_id, sender_id)).fetchone()
+
+    def register_im_user(self, seq: int, message: InboundMessage, profile: ImProfile, response: str,
+                         reason: str, *, reply_ref: str | None = None) -> None:
+        """登记资料、入站完成和回执在同一事务提交；再次登记保留首次验证时间。"""
+        now = time.time()
+        with self.db:
+            self.db.execute("""
+                INSERT INTO im_users(account_id,sender_id,name,alias,departments,position,verified_at,refreshed_at)
+                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(account_id,sender_id) DO UPDATE SET
+                    name=excluded.name, alias=excluded.alias, departments=excluded.departments,
+                    position=excluded.position, refreshed_at=excluded.refreshed_at
+            """, (message.account_id, message.sender_id, profile.name, profile.alias,
+                  json.dumps(profile.departments, ensure_ascii=False), profile.position, now, now))
+            self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
+            self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (seq,))
+            self._outbox(seq, "reply", response, reply_ref)
 
     def image_sources(self, seq: int) -> list[dict[str, str]]:
         row = self.db.execute("SELECT sources FROM inbox_images WHERE inbox_seq=?", (seq,)).fetchone()

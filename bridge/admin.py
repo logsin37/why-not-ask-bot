@@ -220,7 +220,7 @@ def application(manager, token, config: AdminConfig):
 
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
-    for route in ("/", "/bots", "/reviewers", "/reviews", "/sessions", "/settings"):
+    for route in ("/", "/bots", "/reviewers", "/reviews", "/sessions", "/im-users", "/settings"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
     return app

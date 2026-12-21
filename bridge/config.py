@@ -170,6 +170,12 @@ class Config(StrictModel):
             if any(path.is_relative_to(private) for private in private_directories(root, app_home)):
                 raise ValueError(f"{account.id}: 回复风格文件不能放在桥接私有目录中")
             account.default_reply_style_markdown_path = str(path)
+        if account.wecom_identity is not None:
+            # 授权目录含 CLI 凭据，不能落在桥接数据目录（会话工作区、状态）或应用目录内。
+            configured = Path(account.wecom_identity.config_dir)
+            for path in (configured, configured.resolve()):
+                if any(path == base or path.is_relative_to(base) for base in (root, app_home)):
+                    raise ValueError(f"{account.id}: wecom_identity.config_dir 不能放在桥接数据目录或应用目录内")
         Config._validate_access(account, root, app_home, code, skills)
 
     @staticmethod

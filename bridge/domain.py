@@ -1,6 +1,7 @@
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
@@ -8,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints,
 Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,47}$")]
 ToolName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,160}$")]
 PlatformID = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r"^[^\x00-\x20\x7f]+$")]
+DisplayName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80,
+                                               pattern=r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]+$")]
 ENV_NAME_PATTERN = r"[A-Z_][A-Z0-9_]*"
 EnvName = Annotated[str, StringConstraints(pattern=f"^{ENV_NAME_PATTERN}$")]
 
@@ -63,6 +66,36 @@ class AccessPolicy(StrictModel):
     group_roles: dict[PlatformID, Key | None] = Field(default_factory=dict)
 
 
+class WeComIdentity(StrictModel):
+    """按 Bot 调用 wecom-cli 的入口；配置后启用企微人员登记门禁，未配置时保持旧行为。"""
+    cli: Annotated[str, StringConstraints(min_length=1, max_length=4096)] = "wecom-cli"
+    config_dir: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
+
+    @field_validator("cli")
+    @classmethod
+    def validate_cli(cls, value: str) -> str:
+        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("wecom_identity.cli 不能含控制字符或首尾空白")
+        path = Path(value)
+        if path.is_absolute():
+            return str(path)
+        if "/" in value or "\\" in value or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+            raise ValueError("wecom_identity.cli 填命令名（如 wecom-cli）或可执行文件的绝对路径")
+        return value
+
+    @field_validator("config_dir")
+    @classmethod
+    def validate_config_dir(cls, value: str) -> str:
+        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("wecom_identity.config_dir 不能含控制字符或首尾空白")
+        path = Path(value).expanduser()
+        if not path.is_absolute() or any(char in path.as_posix() for char in "*?[]"):
+            raise ValueError("wecom_identity.config_dir 必须是绝对路径或以 ~/ 开头，不可含通配符")
+        if not path.is_dir():
+            raise ValueError(f"wecom_identity.config_dir 必须是本机现有目录：{path}")
+        return str(path)
+
+
 class Account(StrictModel):
     id: Key
     bot_id: PlatformID
@@ -75,6 +108,9 @@ class Account(StrictModel):
     default_reply_style_markdown_path: str | None = None
     access: AccessPolicy
     task_delegates: list[PlatformID] = Field(default_factory=list)
+    user_names: dict[PlatformID, DisplayName] = Field(default_factory=dict)
+    group_names: dict[PlatformID, DisplayName] = Field(default_factory=dict)
+    wecom_identity: WeComIdentity | None = None
 
     @field_validator("secret", "secret_env")
     @classmethod
@@ -141,6 +177,10 @@ class InboundMessage:
     quoted_message_id: str | None = None
     has_images: bool = False
     image_sources: list[dict[str, str]] | None = field(default=None, repr=False, compare=False)
+    # Set from the original WeCom callback; text-only quotes must not become userInit commands.
+    is_plain_text_message: bool | None = field(default=None, compare=False)
+    # Freeze the identity gate at receive time so a later userInit cannot release an earlier message.
+    identity_registered: bool | None = field(default=None, compare=False)
 
     @property
     def chat(self) -> tuple[str, str, str]:

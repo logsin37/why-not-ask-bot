@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from .config import Config
 from .domain import DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
+from .identity import IdentityError, MAX_TEXT, WeComCLI
 from .media import ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, make_permissions, permitted
@@ -26,6 +27,19 @@ MAX_REPLY_BYTES = 20480  # WeCom Markdown messages, measured in UTF-8 bytes
 REPLY_WINDOW = 24 * 60 * 60  # WeCom ordinary-message callback reply window
 IMAGE_READ_ERROR = "这条消息的图片无法读取，请重新发送截图。"
 IMAGE_REVIEW_ERROR = "这条图片消息未完成安全审核，请稍后重试。"
+# 登记消息必须是整条单行纯文本【userInit:企微姓名】：姓名内不能再有【】、换行或控制字符，长度与 MAX_TEXT 一致。
+USER_INIT = re.compile(r"【userInit:([^【】\x00-\x1f\x7f]{1,%d})】" % MAX_TEXT)
+IDENTITY_GUIDE = "请先发送【userInit:你的企微姓名】完成企微身份登记（姓名须与企微通讯录一致），再重新发送要处理的内容。"
+IDENTITY_INVALID = "请整条发送【userInit:你的企微姓名】，姓名不能为空。"
+IDENTITY_UNVERIFIED = "未能核实你的企微身份：请使用企微通讯录中的姓名重新发送【userInit:你的企微姓名】。"
+IDENTITY_FAILURE = {
+    "timeout": "企微身份查询超时，请稍后重新发送【userInit:你的企微姓名】。",
+    "unavailable": "企微身份查询暂不可用，请稍后重新发送【userInit:你的企微姓名】。",
+    "cli_failed": "企微身份查询失败，请稍后重新发送【userInit:你的企微姓名】。",
+    "invalid_response": "企微身份查询失败，请稍后重新发送【userInit:你的企微姓名】。",
+    "unauthorized": "本机器人的企微身份查询尚未授权，请联系管理员处理后重新发送【userInit:你的企微姓名】。",
+    "bot_mismatch": "本机器人的企微身份查询与配置的机器人不一致，请联系管理员处理后重新发送【userInit:你的企微姓名】。",
+}
 
 
 def short_reply(text: str, task_id: str | None = None) -> str:
@@ -88,9 +102,11 @@ def reply_style_metadata(value: str | None) -> dict[str, str] | None:
 
 
 def bridge_context(task, message: InboundMessage, directory: Path, artifacts: Path, temporary: Path,
-                   scope: dict, reply_style: dict | None, *, images: bool) -> str:
+                   scope: dict, reply_style: dict | None, *, origin: str, images: bool) -> str:
     """跟在用户原话之后的桥接上下文：清单只给 path 和 modified_at，不内联资源正文。"""
     lines = ["【Bridge 上下文】上文是本轮用户委托。",
+             origin,
+             "企微用户 ID 只用于区分发言人，回复用姓名，不复述 ID 或旧成员编号。",
              f"任务 {task['id']}。"]
     if task["parent_id"]:
         parent = directory / "tasks" / task["parent_id"]
@@ -135,11 +151,61 @@ class Bridge:
         self.submitted: set[str] = set()
         self.interrupting: set[str] = set()
         self.recover_after: dict[str, float] = {}
+        self.identities: dict[tuple[str, str, str], WeComCLI] = {}
+
+    def registered(self, account, message: InboundMessage) -> bool:
+        """未配置 wecom_identity 的账号沿用旧行为，不设登记门禁。"""
+        return account.wecom_identity is None or self.store.im_user(account.id, message.sender_id) is not None
+
+    def identity_cli(self, account) -> WeComCLI:
+        """按账号的 wecom_identity 配置创建并复用 CLI 入口：同 Bot 跨群和私聊共用，跨 Bot 隔离。"""
+        identity = account.wecom_identity
+        key = (account.id, identity.cli, identity.config_dir)
+        cli = self.identities.get(key)
+        if cli is None:
+            cli = self.identities[key] = WeComCLI(identity.cli, identity.config_dir, account.bot_id)
+        return cli
 
     def receive(self, message: InboundMessage):
-        if not admitted(self.accounts.get(message.account_id), message, self.store):
+        account = self.accounts.get(message.account_id)
+        if not admitted(account, message, self.store):
             return False
-        return self.store.receive(message)
+        registered = self.registered(account, message)
+        if account.wecom_identity is not None:
+            # Freeze the gate result: a later userInit cannot release an earlier message.
+            message = replace(message, identity_registered=registered)
+        # 未登记者的普通消息只回登记引导，图片不进入附件队列。
+        return self.store.receive(message, images=registered)
+
+    async def register_identity(self, account, message: InboundMessage, seq: int, name: str) -> None:
+        """处理整条【userInit:企微姓名】：先核对授权 Bot，再检索并只认回调身份的唯一候选。"""
+        if not name:
+            self.store.close_inbox(seq, "identity_invalid", IDENTITY_INVALID, message.reply_ref)
+            return
+        known = self.store.im_user(account.id, message.sender_id) is not None
+        try:
+            profile = await self.identity_cli(account).find_user(name, message.sender_id)
+        except IdentityError as error:
+            log.info("wecom 身份查询未完成 account=%s inbox_seq=%d reason=%s", account.id, seq, error.reason)
+            kept = "已保留此前的身份登记。" if known else ""
+            self.store.close_inbox(seq, f"identity_{error.reason}",
+                                   kept + IDENTITY_FAILURE.get(error.reason, IDENTITY_FAILURE["cli_failed"]),
+                                   message.reply_ref)
+            return
+        except Exception as error:  # CLI 入口的意外失败只回执，不拖垮入站循环。
+            log.warning("wecom 身份查询异常 account=%s inbox_seq=%d error=%s", account.id, seq, type(error).__name__)
+            self.store.close_inbox(seq, "identity_failed", IDENTITY_FAILURE["cli_failed"], message.reply_ref)
+            return
+        if profile is None:
+            self.store.close_inbox(seq, "identity_unverified", IDENTITY_UNVERIFIED, message.reply_ref)
+            return
+        if not admitted(account, message, self.store):  # CLI 查询期间角色可能已变更
+            self.store.close_inbox(seq, "identity_denied")
+            return
+        # 登记只证明身份；此前被引导的消息不回放，由用户重新发送。
+        text = f"已核实企微身份：{profile.name}。请重新发送刚才的消息。"
+        self.store.register_im_user(seq, message, profile, text, "identity_registered", reply_ref=message.reply_ref)
+        log.info("wecom 身份已登记 account=%s inbox_seq=%d", account.id, seq)
 
     async def admit(self, account, row):
         message = InboundMessage(**json.loads(row["payload"]))
@@ -147,6 +213,25 @@ class Bridge:
         if not admitted(account, message, self.store):
             self.store.close_inbox(seq, "identity_denied")
             return
+        if account.wecom_identity is not None:
+            known = self.store.im_user(account.id, message.sender_id) is not None
+            received_registered = message.identity_registered
+            if received_registered is None:
+                received_registered = known
+            plain = (message.is_plain_text_message is not False and not message.has_images
+                     and not message.quote_text and not message.quoted_message_id)
+            init = USER_INIT.fullmatch(message.text.strip()) if plain else None
+            if init is not None:
+                await self.register_identity(account, message, seq, init.group(1).strip())
+                return
+            if not received_registered:
+                self.store.close_inbox(seq, "unregistered", IDENTITY_GUIDE, message.reply_ref)
+                return
+            if message.chat_type == "group":
+                await self.identity_cli(account).group_name(message.chat_id)  # 取不到群名也继续
+                if not admitted(account, message, self.store):
+                    self.store.close_inbox(seq, "identity_denied")
+                    return
         command = TASK_COMMAND.fullmatch(message.text.strip())
         parent = None
         if command:
@@ -237,6 +322,28 @@ class Bridge:
     def task_scope_permitted(self, account, message, task) -> bool:
         return scope_current(account, message, task, self.store) and self.history_permitted(account, message, task)
 
+    def message_origin(self, account, message: InboundMessage) -> str:
+        # The verified callback sender ID distinguishes same-name members in a shared group session.
+        user = self.store.im_user(account.id, message.sender_id) if account.wecom_identity is not None else None
+        name = user["name"] if user else account.user_names.get(message.sender_id)
+        alias = user["alias"] if user else None
+        if name and alias and name.casefold() != alias.casefold():
+            suffix = re.search(r"[（(]([^()（）]+)[）)]$", name)
+            if suffix and suffix[1].strip().casefold() == alias.casefold():
+                name = name[:suffix.start()].rstrip()
+            name = f"{name}（{alias}）"
+        departments = json.loads(user["departments"]) if user else []
+        if not isinstance(departments, list):
+            departments = []
+        department = f"主部门：{departments[0]}。" if departments else ""
+        speaker = f"{name or '企微用户'}（企微 user id：{message.sender_id}）"
+        if message.chat_type == "single":
+            return f"企微私聊｜本轮发言人：{speaker}。{department}"
+        cached = self.identity_cli(account).cached_group(message.chat_id) if account.wecom_identity is not None else None
+        group_name = cached or account.group_names.get(message.chat_id)
+        group = f"企微群聊「{group_name}」" if group_name else "企微群聊"
+        return f"{group}｜本轮发言人：{speaker}。{department}历史消息未带发言人标注的作者未知，不要推测。"
+
     async def execute_task(self, account, task):
         task_id = task["id"]
         session_id, prompt_id = task["session_id"], task["prompt_id"]
@@ -247,6 +354,10 @@ class Bridge:
             return
         if not self.history_permitted(account, message, task):
             self.store.finish(task, "failed", f"{task_id} 无法续用当前会话，历史委托含有当前权限未覆盖的目标。")
+            return
+        if account.wecom_identity is not None and self.store.im_user(account.id, message.sender_id) is None:
+            # 执行入口再查一次登记；已提交任务的恢复不经这里，维持原行为。
+            self.store.finish(task, "failed", f"{task_id} 未完成企微身份登记。{IDENTITY_GUIDE}")
             return
         chat = self.store.chat(message.chat)
         directory, artifacts, temporary = self.workspace(account.id, chat["chat_key"], task_id)
@@ -278,8 +389,9 @@ class Bridge:
             return
         # 会话已空闲、范围刚复核通过：此刻发布清单，提交前核对它与本轮获准范围一致。
         scope = publish(directory, scope_bytes(decision, resources))
+        origin = self.message_origin(account, message)
         text = task["request_text"] + "\n\n" + bridge_context(task, message, directory, artifacts, temporary, scope,
-                                                               reply_style, images=bool(images))
+                                                                reply_style, origin=origin, images=bool(images))
         if images:
             # 文件 URI 由本机 API 读取，避免把大图片放进 CLI 参数。
             with TemporaryDirectory(dir=temporary) as folder:

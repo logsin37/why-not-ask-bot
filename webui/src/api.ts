@@ -2,6 +2,8 @@ import type {
   BotDetail,
   BotRow,
   DashboardData,
+  ImUserFilter,
+  ImUserRow,
   Page,
   RecordFilters,
   ReplyStylePreview,
@@ -119,6 +121,8 @@ export const api = {
     request<Page<ReviewRow>>('/reviews', { ...options, query }),
   sessions: (query: PageQuery & SessionFilter, options?: RequestOptions) =>
     request<Page<SessionRow>>('/sessions', { ...options, query }),
+  imUsers: (query: PageQuery & ImUserFilter, options?: RequestOptions) =>
+    request<Page<ImUserRow>>('/im-users', { ...options, query }),
   bot: (id: string, options?: RequestOptions) => request<BotDetail>(`/bots/${segment(id)}`, options),
   replyStyle: (id: string, options?: RequestOptions) => request<ReplyStylePreview>(`/bots/${segment(id)}/reply-style`, options),
   reviewer: (id: string, options?: RequestOptions) => request<ReviewerDetail>(`/reviewers/${segment(id)}`, options),

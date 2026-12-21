@@ -12,6 +12,7 @@ const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m
 const ReviewersPage = lazy(() => import('./pages/ReviewersPage').then((m) => ({ default: m.ReviewersPage })));
 const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
 const SessionsPage = lazy(() => import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage })));
+const ImUsersPage = lazy(() => import('./pages/ImUsersPage').then((m) => ({ default: m.ImUsersPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 type Status = { running: boolean; busy: boolean; error: string };
@@ -64,6 +65,7 @@ export function App() {
     reviewers: <ReviewersPage />,
     reviews: <ReviewsPage />,
     sessions: <SessionsPage />,
+    'im-users': <ImUsersPage />,
     settings: <SettingsPage />,
     'not-found': <Result status="404" title="页面不存在" />,
   };

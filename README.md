@@ -10,6 +10,7 @@
 
 - 支持企微私聊和群聊 `@`，通过官方 SDK 建立长连接，工作站无需暴露公网回调端口。一套后台可管理多个独立 Bot 账号，每个 Bot 使用自己的凭据、资源、角色和会话；飞书、钉钉暂未接入。
 - 私聊可直接发截图；私聊和群聊 `@` 都可把说明和截图一起发。支持 PNG、JPEG、GIF 和 WebP，每条最多 5 张。从 `v0.4.2` 起，Bridge 会按需缩小或压缩静态图片，审核和执行使用同一份处理后的图像。审核与执行模型都需要支持图片输入。
+- 可选启用企微人员登记门禁。未登记人员只能发送整条 `【userInit:你的企微姓名】`，桥接器按当前 Bot 调用 `wecom-cli` 通讯录搜索，并只在返回人员标识与当前回调身份完全一致时缓存姓名、别名、部门和职务；登记成功只证明身份，仍需通过现有 RBAC。
 - 复用已运行的 OpenCode 服务、模型、工具、Skill 和 MCP。桥接器只给自己管理的 `sessionID` 下发权限，个人 OpenCode 会话继续使用原权限。可在 OpenCode Web 查看机器人会话记录；桥接运行任务时，避免在同一机器人会话同时发消息。
 - 收到任务编号后，可以查询状态和结果、请求取消，或基于先前任务继续委托。工作站上可用 systemd 用户服务常驻。
 
@@ -27,7 +28,7 @@ flowchart LR
     B -->|受理编号与结果| W
 ```
 
-1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 检查来源和会话权限，审核模型仅判定是否触发安全拦截规则。模型拦截或审核接口出错时不派发；正常请求的歧义由 OpenCode 处理。
+1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 检查来源和会话权限；启用人员登记门禁时，先检查该 Bot 的人员缓存，未登记消息只回复登记指引，不下载图片、不审核、不创建执行任务。审核模型仅判定是否触发安全拦截规则。模型拦截或审核接口出错时不派发；正常请求的歧义由 OpenCode 处理。
 2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。桥接器按会话角色下发 OpenCode 权限；执行消息以用户原文开头，图片仍随同一轮提交。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
 3. **记录和回传。** SQLite 分开记录审核调用、任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
 
@@ -62,7 +63,7 @@ python start.py
 
 macOS / Linux 上也可以用 `python3 start.py`；Windows 上装了 Python Launcher 时可以用 `py -3 start.py`。首次运行会在解压目录创建 `.venv`，从 Python 包源安装锁定依赖。随后启动后台并打开本机管理页；再次运行会打开已有后台。`--no-browser` 只输出本机访问链接。
 
-管理台是只读的：**总览**显示桥接、Bot 和审核数据；**Bot** 下的机器人、审核器、审核记录和会话记录支持分页并可打开详情；**系统设置**展示当前 YAML 配置（省略项使用默认值），凭据只显示是否已配置。会话记录来自桥接器登记的会话和任务，审核记录使用调用时保存的模型 ID。
+管理台是只读的：**总览**显示桥接、Bot 和审核数据；**Bot** 下的机器人、审核器、审核记录、会话记录和 **IM 用户** 支持分页。IM 用户页面按渠道和 Bot 展示身份缓存、姓名、别名、部门、职务以及首次/最近验证时间，不提供详情页。**系统设置**展示当前 YAML 配置（省略项使用默认值），凭据只显示是否已配置。会话记录来自桥接器登记的会话和任务，审核记录使用调用时保存的模型 ID。
 
 首次配置时，先从 `config/accounts.example.yaml` 复制一份到应用 home 的 `config/accounts.yaml`，按下文填写并校验。要同时运行管理台和桥接器，先用 `python start.py --prepare` 创建环境，再用环境内的 Python 前台启动：Linux/macOS 使用 `.venv/bin/python start.py --serve --start-bridge`，Windows 使用 `.venv\Scripts\python.exe start.py --serve --start-bridge`。另开终端运行 `python start.py` 打开管理台；前台进程用 `Ctrl+C` 停止。常驻使用下方的 systemd 示例或系统进程管理器。旧版已写入的 `config/bridge-enabled` 标志仍可由 `--serve` 恢复。
 
@@ -146,10 +147,32 @@ npm --prefix webui run build
 | `accounts[].id`、`channel`、`bot_id` | `id` 是桥接器内部稳定 ID；`channel` 填 `wecom`；`bot_id` 填企微智能机器人长连接页面的 BotID。只换同一个 Bot 的 Secret 时保留 `id`；接入不同 Bot 时使用新 `id`。 |
 | `accounts[].secret`、`enabled` | 本地 `secret` 优先。需要从环境读取时将其设为 `null`，并写 `secret_env: "env:WECOM_BOT_A_SECRET"`。旧格式的 `secret_env` 会在同名变量存在时取其值，否则按明文使用。配置齐备后再设 `enabled: true`。 |
 | `mention_prefix`、`task_delegates` | 都可省略。Bot 显示名含空格时填写 `@完整显示名`；代管任务只填用户明确授权的 `userid`。 |
+| `accounts[].user_names`、`accounts[].group_names` | 可选。分别用企微回调中的 `userid`、`chatid` 配置显示名，如 `user_names: {"实际 userid": "张三"}`。名称只供模型识别，授权和任务归属仍用回调 ID。 |
+| `accounts[].wecom_identity` | 可选。配置后启用人员登记门禁；`cli` 填 `wecom-cli` 或绝对路径，`config_dir` 填该 CLI 的现存授权目录（例如 `~/.config/wecom`），目录不能位于 Bridge 应用 home 或 `data_root` 中。未知人员先发 `【userInit:企微姓名】`，查询失败不放行；已缓存人员在 CLI 暂时不可用时可继续按缓存处理。 |
 | `accounts[].default_reply_style_markdown_path` | 可选，仅对该 Bot 生效。填绝对路径或 `~/` 开头的 `.md` / `.markdown` 路径，例如 `~/.wnab/default_reply_style.md`。放在桥接私有子目录以外；缺失或未配置时用默认口吻。 |
 | `data_root`、`parallel_tasks` | 省略 `data_root` 时，工作目录跟随应用 home；可填写独立的专用目录，例如 `~/wnab-data`。已有会话保留原 `data_root`，避免 OpenCode 会话保存的工作目录发生变化。 |
 
 回复风格文件无需注册为 Skill。桥接器只传路径和 UTC 修改时间，OpenCode 用原生 `read` 按需读取；同会话可复用当前上下文里的同版本规则。编辑或删除文件在下次派发时生效；修改 YAML 里的路径按常规配置流程重启桥接器。受理、取消、审核等固定提示由桥接器生成。
+
+[企微普通消息回调](https://developer.work.weixin.qq.com/document/path/101463)不带群名或发言人姓名。启用人员登记门禁后，Bridge 会在每轮群聊委托的原文下方标明已核实的姓名、企微 user id 和主部门；user id 用于区分同名成员。此前已发往 OpenCode 的消息没有这行标注；新委托会提示模型不要猜测这些历史消息的发言人。
+
+#### 企微人员登记与名称缓存
+
+在需要登记门禁的 Bot 下配置 `wecom_identity`，省略该配置的旧账号继续原有流程：
+
+```yaml
+wecom_identity:
+  cli: "wecom-cli"
+  config_dir: "~/.config/wecom"
+```
+
+先安装官方 CLI（`npm install -g @wecom/cli`），在对应的 `WECOM_CLI_CONFIG_DIR` 下完成 `wecom-cli auth init` 授权。`auth show` 显示的 Bot 必须与本 Bridge 账号一致；多 Bot 需要分别指定各自的 CLI 配置目录。授权目录必须已存在，并位于 Bridge 应用 home 和 `data_root` 之外。CLI 和授权配置独立安装，不包含在 Bridge ZIP 中。systemd 等后台进程的 PATH 不一定包含 nvm，`cli` 可以直接填可运行文件的绝对路径；使用 npm 的 Node.js 启动器时还需确保该进程能找到 `node`。
+
+在有 RBAC 角色的私聊或群聊中，未知发言人会收到 `【userInit:你的企微姓名】` 提示。登记命令必须是整条纯文本，不附图片或引用。Bridge 使用姓名作为 `contact users search` 的关键词，指定 `search_mode: "list"`；仅缓存候选中与回调发送者标识完全一致的本人记录，不把自报姓名直接当作已验证资料，也不导入其他候选。平台搜索仍有数量截断且无分页；找不到本人时本次登记失败，不选择其他同名人员。
+
+登记成功后请重新发送原请求，之前被门禁拦下的消息不会重放。同一人在同一 Bot 的私聊与各个群聊共用资料，不同 Bot 隔离。重复发送登记命令可刷新姓名、别名、部门及职务，保留首次验证时间；刷新失败保留已有资料。缓存没有强制过期时间，CLI 暂时不可用时已登记人员仍按缓存进入原有审核和 RBAC 流程。登记本身不修改角色或任务归属。
+
+新派发正文使用已验证姓名（有别名时显示为“姓名（别名）”）、企微 user id 与主部门；群名从 CLI 的最近会话列表匹配并缓存，查询失败不阻断已登记人员。姓名或别名相同的群成员由 user id 区分，不再显示“群成员 1”等编号。管理台「IM 用户」仅展示已经登记成功的记录，可按渠道、Bot 和关键词查询，无编辑、删除或详情入口。
 
 **按用户的用途填权限：**
 
