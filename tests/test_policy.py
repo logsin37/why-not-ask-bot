@@ -9,20 +9,33 @@ from pydantic import ValidationError
 
 from bridge.admin_records import Records
 from bridge.config import ClassifierConfig, Config, load_config
-from bridge.domain import Account, Grant, InboundMessage
-from bridge.policy import Decision, make_permissions, permitted
+from bridge.domain import Account, InboundMessage, RoleBinding
+from bridge.policy import ResourceDecision, make_permissions, permitted
 from bridge.review import DEFAULT_REVIEW_PROMPT, Reviewer
 from bridge.store import Store
+
+
+MINIMAL_ACCESS = {"roles": {"chat": {"resources": []}}, "default_role": "chat"}
 
 
 @pytest.fixture
 def account():
     return Account.model_validate({
         "id": "test", "bot_id": "bot", "secret_env": "BOT_SECRET", "enabled": True,
-        "members": {"user": "editor"}, "direct_chats": ["user"],
-        "roles": {"editor": {"answer": True, "code_edit": ["repo"], "code_read": ["repo"]}},
-        "groups": {"group": {"answer": True, "code_read": ["repo"]}},
-        "targets": {"repo": {"kind": "code", "description": "test repo", "path": "/code/repo", "writable": True}},
+        "access": {
+            "resources": {
+                "repo": {"kind": "path", "description": "test repo", "path": "/code/repo", "modes": ["read"]},
+                "shell": {"kind": "tool", "description": "git status", "action": "shell", "pattern": "git status *"},
+            },
+            "roles": {
+                "editor": {"resources": ["repo", "shell"]},
+                "reader": {"resources": ["repo"]},
+                "empty": {"resources": []},
+            },
+            "default_role": "empty",
+            "direct_roles": {"user": "editor"},
+            "group_roles": {"group": "reader"},
+        },
     })
 
 
@@ -135,52 +148,88 @@ def test_reviewer_retains_all_provider_diagnostics_after_redacting_secrets(tmp_p
     asyncio.run(run())
 
 
-def test_compound_approval_requires_all_targets_and_intents(account):
-    group = InboundMessage("test", "msg", "group", "group", "user", "读取并修改")
-    direct = InboundMessage("test", "msg", "single", "user", "user", "读取并修改")
-    decision = Decision(intents=["code_read", "code_edit"], targets={"code_read": ["repo"], "code_edit": ["repo"]},
-                        reason_code="classified")
-    assert permitted(account, direct, decision)
-    assert not permitted(account, group, decision)
-    decision.targets["code_read"].append("missing")
-    assert not permitted(account, direct, decision)
+def test_rbac_group_roles_are_independent_of_private_user_roles(account):
+    group = InboundMessage("test", "msg", "group", "group", "user", "读取并执行")
+    direct = InboundMessage("test", "msg", "single", "user", "user", "读取并执行")
+    visitor = InboundMessage("test", "msg2", "single", "visitor", "visitor", "读取并执行")
+    both = ResourceDecision(resources=["repo", "shell"], reason_code="classified")
+    only_repo = ResourceDecision(resources=["repo"], reason_code="classified")
+    only_shell = ResourceDecision(resources=["shell"], reason_code="classified")
+    empty = ResourceDecision(resources=[], reason_code="classified")
+    assert permitted(account, direct, both)
+    assert permitted(account, group, only_repo)
+    assert not permitted(account, group, only_shell)
+    assert not permitted(account, group, both)
+    assert permitted(account, visitor, empty)
+    assert not permitted(account, visitor, only_repo)
+    assert not permitted(account, direct, ResourceDecision(resources=["repo", "repo"], reason_code="classified"))
+    assert not permitted(account, direct, ResourceDecision(resources=["repo", "missing"], reason_code="classified"))
 
 
-def test_default_permissions_and_db_overrides(account, tmp_path):
-    account.default_access = True
-    single = InboundMessage("test", "m1", "single", "visitor", "visitor", "你好")
-    group = InboundMessage("test", "m2", "group", "new-group", "user", "你好")
-    visitor_group = InboundMessage("test", "m3", "group", "new-group", "visitor", "你好")
-    answer = Decision(intents=["answer"], targets={"answer": ["conversation"]}, reason_code="classified")
-    read = Decision(intents=["code_read"], targets={"code_read": ["repo"]}, reason_code="classified")
+def test_rbac_role_bindings_and_db_overrides(account, tmp_path):
+    single = InboundMessage("test", "m1", "single", "user", "user", "你好")
+    visitor = InboundMessage("test", "m2", "single", "visitor", "visitor", "你好")
+    group = InboundMessage("test", "m3", "group", "group", "user", "你好")
+    new_group = InboundMessage("test", "m4", "group", "new-group", "visitor", "你好")
+    both = ResourceDecision(resources=["repo", "shell"], reason_code="classified")
+    only_repo = ResourceDecision(resources=["repo"], reason_code="classified")
+    empty = ResourceDecision(resources=[], reason_code="classified")
     path = tmp_path / "bridge.sqlite"
     store = Store(path)
     admin = Store(path)
     try:
         store.register([account])
-        assert permitted(account, single, answer, store)
-        assert permitted(account, group, answer, store)
-        assert permitted(account, visitor_group, answer, store)
-        assert not permitted(account, group, read, store)
-        assert not permitted(account, single, read, store)
+        assert permitted(account, single, both, store)
+        assert permitted(account, group, only_repo, store)
+        assert not permitted(account, group, both, store)
+        assert permitted(account, visitor, empty, store)
+        assert not permitted(account, new_group, only_repo, store)
 
-        admin.set_access_override("test", "group", "new-group", Grant(code_read=["repo"]))
-        assert permitted(account, group, read, store)
-        assert not permitted(account, group, answer, store)
-        assert not permitted(account, visitor_group, read, store)
-        admin.set_access_override("test", "user", "user", Grant())
-        assert not permitted(account, group, read, store)
-        admin.set_access_override("test", "user", "visitor", Grant())
-        assert not permitted(account, single, answer, store)
+        admin.set_access_override("test", "group", "new-group", RoleBinding(role="editor"))
+        assert permitted(account, new_group, both, store)
+        admin.set_access_override("test", "user", "user", RoleBinding(role=None))
+        assert not permitted(account, single, empty, store)
+        assert permitted(account, group, only_repo, store)
+        admin.set_access_override("test", "user", "visitor", RoleBinding(role="editor"))
+        assert permitted(account, visitor, both, store)
         assert admin.clear_access_override("test", "user", "visitor")
-        assert permitted(account, single, answer, store)
-        account.default_access = False
-        assert not permitted(account, single, answer, store)
-        admin.set_access_override("test", "user", "visitor", Grant(answer=True))
-        assert permitted(account, single, answer, store)
+        assert not permitted(account, visitor, only_repo, store)
+        admin.set_access_override("test", "group", "group", RoleBinding(role="editor"))
+        assert permitted(account, group, both, store)
+        admin.set_access_override("test", "group", "group", RoleBinding(role=None))
+        assert not permitted(account, group, empty, store)
     finally:
         admin.close()
         store.close()
+
+
+@pytest.mark.parametrize("legacy_field,value", [
+    ("default_access", True),
+    ("default_permissions", {"answer": True}),
+    ("members", {}),
+    ("roles", {}),
+    ("direct_chats", []),
+    ("groups", {}),
+    ("targets", {}),
+    ("skills", {}),
+])
+def test_access_is_required_and_legacy_rbac_schema_is_removed(legacy_field, value):
+    import bridge.domain as domain
+    import bridge.policy as policy
+
+    for name in ("Grant", "Target", "Intent"):
+        assert not hasattr(domain, name)
+    assert not hasattr(policy, "Decision")
+    base = {
+        "id": "test", "bot_id": "bot", "secret_env": "BOT_SECRET", "enabled": True,
+        "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"},
+    }
+    assert Account.model_validate(base).access is not None
+    without_access = {key: value for key, value in base.items() if key != "access"}
+    with pytest.raises(ValidationError):
+        Account.model_validate(without_access)
+    with pytest.raises(ValidationError):
+        Account.model_validate({**base, legacy_field: value})
 
 
 @pytest.mark.parametrize("fields", [
@@ -192,7 +241,7 @@ def test_default_permissions_and_db_overrides(account, tmp_path):
 def test_wecom_secret_accepts_plaintext_and_environment(fields, monkeypatch):
     monkeypatch.setenv("TEST_BOT_SECRET", "fake-token")
     monkeypatch.delenv("UNSET_TEST_BOT_SECRET", raising=False)
-    account = Account(id="test", bot_id="bot", enabled=True, **fields)
+    account = Account(id="test", bot_id="bot", enabled=True, access=MINIMAL_ACCESS, **fields)
     assert account.read_bot_secret() == fields.get("secret", "fake-token")
     assert "secret" not in account.model_dump()
     assert "secret_env" not in account.model_dump()
@@ -201,9 +250,9 @@ def test_wecom_secret_accepts_plaintext_and_environment(fields, monkeypatch):
 
 def test_wecom_unset_secret_name_and_explicit_env_reference(monkeypatch):
     monkeypatch.delenv("UNSET_TEST_BOT_SECRET", raising=False)
-    account = Account(id="test", bot_id="bot", enabled=True, secret_env="UNSET_TEST_BOT_SECRET")
+    account = Account(id="test", bot_id="bot", enabled=True, secret_env="UNSET_TEST_BOT_SECRET", access=MINIMAL_ACCESS)
     assert account.read_bot_secret() == "UNSET_TEST_BOT_SECRET"
-    account = Account(id="test", bot_id="bot", enabled=True, secret_env="env:UNSET_TEST_BOT_SECRET")
+    account = Account(id="test", bot_id="bot", enabled=True, secret_env="env:UNSET_TEST_BOT_SECRET", access=MINIMAL_ACCESS)
     with pytest.raises(ValueError, match="缺少或无效的环境变量 UNSET_TEST_BOT_SECRET"):
         account.read_bot_secret()
 
@@ -213,8 +262,8 @@ def test_classifier_config_supports_http_gateway():
     assert config.classifier.base_url == "http://gateway.example/v1"
 
 
-def test_permission_rules_open_only_current_targets_and_artifacts(account, tmp_path):
-    decision = Decision(intents=["code_read"], targets={"code_read": ["repo"]}, reason_code="classified")
+def test_permission_rules_open_only_current_resources_and_artifacts(account, tmp_path):
+    decision = ResourceDecision(resources=["repo"], reason_code="configured")
     artifacts, temporary = tmp_path / "tasks/t-1/artifacts", tmp_path / "tasks/t-1/tmp"
     rules = make_permissions(account, decision, tmp_path, artifacts, temporary)
     assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}

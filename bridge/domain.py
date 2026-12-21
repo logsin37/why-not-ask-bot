@@ -10,33 +10,10 @@ ToolName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,160}$")]
 PlatformID = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r"^[^\x00-\x20\x7f]+$")]
 ENV_NAME_PATTERN = r"[A-Z_][A-Z0-9_]*"
 EnvName = Annotated[str, StringConstraints(pattern=f"^{ENV_NAME_PATTERN}$")]
-Intent = Literal["answer", "business_read", "code_read", "code_edit"]
-TARGET_INTENTS = ("business_read", "code_read", "code_edit")
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class Grant(StrictModel):
-    answer: bool = False
-    business_read: list[Key] = Field(default_factory=list)
-    code_read: list[Key] = Field(default_factory=list)
-    code_edit: list[Key] = Field(default_factory=list)
-
-    def grants(self, intent: Intent, target: str) -> bool:
-        return self.answer and target == "conversation" if intent == "answer" else target in getattr(self, intent)
-
-    def is_empty(self) -> bool:
-        return not (self.answer or self.business_read or self.code_read or self.code_edit)
-
-
-class Target(StrictModel):
-    kind: Literal["business", "code", "reference"]
-    description: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    path: str | None = None
-    writable: bool = False
-    tools: list[ToolName] = Field(default_factory=list)
 
 
 class PathResource(StrictModel):
@@ -96,28 +73,8 @@ class Account(StrictModel):
     external_tenant: str | None = None
     mention_prefix: Annotated[str, StringConstraints(min_length=2, max_length=128, pattern=r"^[@＠][^\r\n\x00]+$")] | None = None
     default_reply_style_markdown_path: str | None = None
-    access: AccessPolicy | None = None
-    default_access: bool = False
-    default_permissions: Grant = Field(default_factory=lambda: Grant(answer=True))
-    members: dict[PlatformID, Key] = Field(default_factory=dict)
-    roles: dict[Key, Grant] = Field(default_factory=dict)
-    direct_chats: list[PlatformID] = Field(default_factory=list)
-    groups: dict[PlatformID, Grant] = Field(default_factory=dict)
-    targets: dict[Key, Target] = Field(default_factory=dict)
+    access: AccessPolicy
     task_delegates: list[PlatformID] = Field(default_factory=list)
-    skills: dict[Key, str] = Field(default_factory=dict)
-
-    def allows_target(self, intent: Intent, key: str) -> bool:
-        if intent == "answer":
-            return key == "conversation"
-        target = self.targets.get(key)
-        if target is None:
-            return False
-        if intent == "business_read":
-            return target.kind == "business"
-        if intent == "code_read":
-            return target.kind in {"code", "reference"}
-        return target.kind == "code" and target.writable
 
     @field_validator("secret", "secret_env")
     @classmethod

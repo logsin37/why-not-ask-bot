@@ -6,8 +6,8 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from .domain import Account, Grant, InboundMessage, RoleBinding
-from .policy import Decision, ResourceDecision
+from .domain import Account, InboundMessage, RoleBinding
+from .policy import ResourceDecision
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -74,6 +74,17 @@ CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(account_id, processed, seq);
 """
 
 
+def role_binding(grant_json: str) -> RoleBinding:
+    """Decode a stored session binding; rows without a usable role deny the session."""
+    try:
+        data = json.loads(grant_json)
+        if isinstance(data, dict) and "role" in data:
+            return RoleBinding.model_validate(data)
+    except ValueError:  # Invalid JSON and pydantic errors both mean the row cannot grant anything.
+        pass
+    return RoleBinding(role=None)
+
+
 class Store:
     def __init__(self, path: Path):
         self.db = sqlite3.connect(path, timeout=2)
@@ -97,17 +108,15 @@ class Store:
                 self.db.execute("UPDATE outbox SET status='unconfirmed' WHERE status='sending'")
                 self.db.execute("UPDATE tasks SET state='queued' WHERE state='running' AND submitted=0")
 
-    def access_override(self, account_id: str, scope: str, external_id: str) -> Grant | RoleBinding | None:
+    def access_override(self, account_id: str, scope: str, external_id: str) -> RoleBinding | None:
         row = self.db.execute("""
             SELECT grant_json FROM access_overrides WHERE account_id=? AND scope=? AND external_id=?
         """, (account_id, scope, external_id)).fetchone()
         if row is None:
             return None
-        data = json.loads(row["grant_json"])
-        schema = RoleBinding if "role" in data else Grant
-        return schema.model_validate(data)
+        return role_binding(row["grant_json"])
 
-    def set_access_override(self, account_id: str, scope: str, external_id: str, grant: Grant | RoleBinding):
+    def set_access_override(self, account_id: str, scope: str, external_id: str, binding: RoleBinding):
         if scope not in {"user", "group"}:
             raise ValueError("权限覆盖类型必须是 user 或 group")
         if not external_id or len(external_id) > 256 or any(ord(char) < 33 or ord(char) == 127 for char in external_id):
@@ -117,7 +126,7 @@ class Store:
                 INSERT INTO access_overrides(account_id,scope,external_id,grant_json,updated) VALUES (?,?,?,?,?)
                 ON CONFLICT(account_id,scope,external_id) DO UPDATE
                 SET grant_json=excluded.grant_json,updated=excluded.updated
-            """, (account_id, scope, external_id, grant.model_dump_json(), time.time()))
+            """, (account_id, scope, external_id, binding.model_dump_json(), time.time()))
 
     def clear_access_override(self, account_id: str, scope: str, external_id: str) -> bool:
         with self.db:
@@ -196,7 +205,7 @@ class Store:
             if response:
                 self._outbox(seq, "reply", response, reply_ref, task_id)
 
-    def accept(self, seq: int, message: InboundMessage, decision: Decision | ResourceDecision, model: str, parent_id: str | None,
+    def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
                write_paths: list[str], target_scope: dict, *, images: list[str] | None = None):
         chat_key = hashlib.sha256(json.dumps(message.chat, ensure_ascii=False).encode()).hexdigest()
         task_id = "t-" + uuid4().hex[:16]

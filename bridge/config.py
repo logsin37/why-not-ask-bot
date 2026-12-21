@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from pydantic import AnyHttpUrl, Field, PrivateAttr, SecretStr, ValidationInfo, field_validator, model_validator
 from ruamel.yaml import YAML, YAMLError
 
-from .domain import TARGET_INTENTS, Account, EnvName, McpResource, PathResource, SkillResource, StrictModel, ToolResource, read_secret
+from .domain import Account, EnvName, McpResource, PathResource, SkillResource, StrictModel, ToolResource, read_secret
 from .platform_paths import DEFAULT_HOME, SYSTEM_TEMP, resolve_home
 
 MODEL = r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+(?:#[a-zA-Z0-9_.-]+)?"
@@ -170,44 +170,7 @@ class Config(StrictModel):
             if any(path.is_relative_to(private) for private in private_directories(root, app_home)):
                 raise ValueError(f"{account.id}: 回复风格文件不能放在桥接私有目录中")
             account.default_reply_style_markdown_path = str(path)
-        if account.access is not None:
-            legacy = {"default_access", "default_permissions", "roles", "members", "direct_chats", "groups", "targets", "skills"}
-            defaults = Account(id="legacy-default", bot_id="placeholder")
-            if any(getattr(account, key) != getattr(defaults, key) for key in legacy):
-                raise ValueError(f"{account.id}: access 与旧版权限字段不能混用")
-            Config._validate_access(account, root, app_home, code, skills)
-            return
-        if set(account.members.values()) - account.roles.keys():
-            raise ValueError(f"{account.id}: 成员引用了未知角色")
-        if set(account.task_delegates) - account.members.keys():
-            raise ValueError(f"{account.id}: 任务代管人必须是已登记成员")
-        if "conversation" in account.targets:
-            raise ValueError("conversation 是保留目标")
-        for target_id, target in account.targets.items():
-            if target.kind == "business":
-                if target.path is not None or target.writable:
-                    raise ValueError(f"{target_id}: 业务目标不可配置本地写入或目录")
-                if any("_" not in tool or tool in NATIVE_ACTIONS for tool in target.tools):
-                    raise ValueError(f"{target_id}: tools 只能填写具体的 MCP 工具动作")
-                continue
-            if target.tools:
-                raise ValueError(f"{target_id}: tools 仅用于业务查询目标")
-            if target.path is None:
-                raise ValueError(f"{target_id}: 缺少路径")
-            base = code if target.kind == "code" else root
-            if target.writable and target.kind != "code":
-                raise ValueError(f"{target_id}: 路径或写入权限不在授权边界内")
-            target.path = Config._resource_path(target_id, target.path, root, app_home, base)
-        for name, value in account.skills.items():
-            path = absolute_path(value)
-            if not inside(path, skills):
-                raise ValueError(f"{name}: Skill 路径不在 ~/.agents/ 内")
-            account.skills[name] = str(path)
-        for grant in [account.default_permissions, *account.roles.values(), *account.groups.values()]:
-            for intent in TARGET_INTENTS:
-                for target_id in getattr(grant, intent):
-                    if not account.allows_target(intent, target_id):
-                        raise ValueError(f"{account.id}: 无效授权 {intent}/{target_id}")
+        Config._validate_access(account, root, app_home, code, skills)
 
     @staticmethod
     def _resource_path(key: str, value: str, root: Path, app_home: Path, *allowed: Path, allow_root: bool = False) -> str:

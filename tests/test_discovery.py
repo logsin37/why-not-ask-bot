@@ -8,7 +8,9 @@ def test_discovery_reports_only_id_probe_and_closes_connection(monkeypatch, caps
     async def scenario():
         stopping = asyncio.Event()
         closed = asyncio.Event()
-        account = Account(id="demo", bot_id="bot", secret_env="BOT_SECRET", enabled=False, members={}, roles={})
+        access = {"roles": {"chat": {"resources": []}}, "default_role": "chat"}
+        account = Account(id="demo", bot_id="bot", secret_env="BOT_SECRET", enabled=False, access=access)
+        original_access = account.access.model_dump()
         monkeypatch.setattr(main, "shutdown_event", lambda: stopping)
 
         class ProbeChannel:
@@ -32,9 +34,7 @@ def test_discovery_reports_only_id_probe_and_closes_connection(monkeypatch, caps
         await main.discover(account, "fake-bot-secret")
         assert closed.is_set()
         assert not account.enabled
-        assert account.members == {}
-        assert account.direct_chats == []
-        assert account.groups == {}
+        assert account.access.model_dump() == original_access
 
     asyncio.run(scenario())
     output = capsys.readouterr().out
@@ -59,8 +59,11 @@ def test_discovery_cli_needs_only_selected_bot_secret_and_leaves_no_database(tmp
         '    bot_id: "bot"\n'
         '    secret_env: "BOT_SECRET"\n'
         '    enabled: false\n'
-        '    members: {}\n'
-        '    roles: {}\n',
+        '    access:\n'
+        '      roles:\n'
+        '        chat:\n'
+        '          resources: []\n'
+        '      default_role: "chat"\n',
         encoding="utf-8",
     )
     calls = []

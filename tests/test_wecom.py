@@ -32,7 +32,8 @@ class FakeClient:
 def test_wecom_authenticates_before_accepting_group_command_and_sends_on_origin(monkeypatch):
     async def scenario():
         account = Account(id="demo", bot_id="expected-bot", secret_env="BOT_SECRET", enabled=True,
-                          mention_prefix="@Test Robot", members={}, roles={})
+                          mention_prefix="@Test Robot",
+                          access={"roles": {"chat": {"resources": []}}, "default_role": "chat"})
         received = []
         channel = WeCom(account, "fake-secret", received.append)
         client = FakeClient()

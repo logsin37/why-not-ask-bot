@@ -24,7 +24,7 @@ export interface BotRow {
   has_secret: boolean;
 }
 
-/** The detail also carries model config fields, paths and legacy grants, so unknown keys stay reachable. */
+/** The detail also carries model config fields, paths and the RBAC `access` policy, so unknown keys stay reachable. */
 export type BotDetail = BotRow & Record<string, unknown>;
 
 export interface ReviewRow {

@@ -12,12 +12,12 @@ import httpx
 from pydantic import ValidationError
 
 from .config import load_config
-from .domain import TARGET_INTENTS, Account, Grant, InboundMessage, RoleBinding
+from .domain import Account, InboundMessage, RoleBinding
 from .opencode import OpenCode
 from .platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
 from .review import Reviewer
 from .service import Bridge
-from .store import Store
+from .store import Store, role_binding
 from .wecom import WeCom
 
 log = logging.getLogger(__name__)
@@ -49,25 +49,20 @@ def manage_access(config, args) -> None:
         raise ValueError("会话类型必须是 direct（私聊）或 group（群聊）")
     scope = "user" if change and change[1] == "direct" else change[1] if change else None
     if args.access_set:
-        grant = access_assignment(account, change[3])
+        binding = access_assignment(account, change[3])
 
     store = Store(state_directory(config.home) / "bridge.sqlite")
     try:
         store.register([account], recover=False)
         if args.access_list:
-            rows = store.list_access_overrides(account_id)
             entries = []
-            for row in rows:
-                data = json.loads(row["grant_json"])
-                scope_name = row["scope"]
-                if account.access is not None and scope_name == "user":
-                    scope_name = "direct"
-                entry = {"scope": scope_name, "id": row["external_id"]}
-                entry.update(data if "role" in data else {"permissions": data})
-                entries.append(entry)
+            for row in store.list_access_overrides(account_id):
+                binding = role_binding(row["grant_json"])
+                scope_name = "direct" if row["scope"] == "user" else "group"
+                entries.append({"scope": scope_name, "id": row["external_id"], "role": binding.role})
             print(json.dumps(entries, ensure_ascii=False, indent=2))
         elif args.access_set:
-            store.set_access_override(account_id, scope, change[2], grant)
+            store.set_access_override(account_id, scope, change[2], binding)
             print("已保存权限例外。")
         elif store.clear_access_override(account_id, scope, change[2]):
             print("已移除权限例外，将按 YAML 中的规则处理。")
@@ -77,27 +72,14 @@ def manage_access(config, args) -> None:
         store.close()
 
 
-def access_assignment(account: Account, profile: str) -> Grant | RoleBinding:
-    if account.access is not None:
-        if profile == "deny":
-            return RoleBinding(role=None)
-        role = profile.removeprefix("role:")
-        if role not in account.access.roles:
-            raise ValueError("请填写 access.roles 中已有的角色名，或 deny")
-        return RoleBinding(role=role)
-    if profile in {"answer", "deny"}:
-        return Grant(answer=profile == "answer")
-    if profile.startswith("role:") and profile[5:] in account.roles:
-        return account.roles[profile[5:]]
-    try:
-        grant = Grant.model_validate_json(profile)
-    except ValidationError:
-        raise ValueError("旧版权限请填写 answer、deny、role:角色名或权限 JSON") from None
-    for intent in TARGET_INTENTS:
-        for target in getattr(grant, intent):
-            if not account.allows_target(intent, target):
-                raise ValueError(f"账号 YAML 未定义或未开放目标：{intent}={target}")
-    return grant
+def access_assignment(account: Account, profile: str) -> RoleBinding:
+    if profile == "deny":
+        return RoleBinding(role=None)
+    # "role:<name>" also reaches a role that is literally called deny.
+    role = profile.removeprefix("role:")
+    if role not in account.access.roles:
+        raise ValueError("请填写 access.roles 中已有的角色名，或 deny")
+    return RoleBinding(role=role)
 
 
 def shutdown_event() -> asyncio.Event:

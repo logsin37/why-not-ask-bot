@@ -28,7 +28,7 @@ flowchart LR
 ```
 
 1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 检查来源和会话权限，审核模型仅判定是否触发安全拦截规则。模型拦截或审核接口出错时不派发；正常请求的歧义由 OpenCode 处理。
-2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。派发使用所绑定角色的完整资源和固定安全限制，工具由 OpenCode 选择。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
+2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。桥接器按会话角色下发 OpenCode 权限；执行消息以用户原文开头，图片仍随同一轮提交。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
 3. **记录和回传。** SQLite 分开记录审核调用、任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
 
 应用 **home** 默认是 `~/.wnab/`：配置在 `config/accounts.yaml`，SQLite 在 `state/bridge.sqlite`，日志在 `logs/bridge.log`，管理页运行文件在 `run/`。`data_root` 只决定会话工作目录 `<data_root>/conversations/`，每轮有独立的 `artifacts/` 和 `tmp/`；不填时跟随应用 home。
@@ -42,7 +42,9 @@ flowchart LR
 | `path` | `path`、`modes` | `read` 读仓库；`write` 允许原生工具修改文件 |
 | `mcp` | 具体工具的 `action` | `ticket-mcp_get_ticket` |
 
-每项资源用 `description` 说明用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续准入、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
+从 `v0.4.3` 起，每个 Bot 的授权统一通过 `access` 配置。每项资源用 `description` 说明用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续准入、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
+
+桥接器在每个会话的工作目录维护一份只读 `bridge-scope.json`，把有效 `scope` 和资源说明 `resources` 放在一起。每轮只附清单的 `path` 和 `modified_at`；同一份清单内容不变时保留修改时间。OpenCode 需要用资源时可按需读取或复用上下文中的同版本清单。实际授权由桥接器校验并下发，读取清单不会增加权限。
 
 `resources: []` 可用于问答和整理会话文本。需要「切到 `test` 后读代码」时，同时授予切分支的 Shell 资源和仓库的 `path` 读取资源。OpenCode 的命令规则与目录规则分别检查，`workdir` 增加外部目录权限并提示模型使用该目录，不能将一条命令硬性绑定到该目录。
 
@@ -153,7 +155,7 @@ npm --prefix webui run build
 
 1. 在目标 Bot 的 `access.resources` 定义工具、Skill、路径或 MCP，写明 `description`。Skill 要核对 OpenCode 登记的 Skill ID 和本机目录；其脚本需要的命令、文件或 MCP 能力另行定义。Shell 的 `pattern` 匹配命令，`websearch` 匹配搜索词，`webfetch` 匹配 URL，`subagent` 匹配代理 ID，`generate_image` 匹配模型。`execute`、`question` 和 `browser` 使用 `*`；`question` 的交互表单目前不经企微转发，`browser` 需要连接 OpenCode Desktop。MCP 用 OpenCode 的具体 `<server>_<tool>` 动作名。
 2. 在 `access.roles.<角色名>.resources` 引用上一步的资源 ID。首次连通测试可留空。授予 Shell 时按用户需要选择命令级匹配；`shell` 的 `*` 或 `execute` 的 `*` 应作为明确的授权选择，尤其是放入默认角色时。
-3. 按用户指定设置默认、私聊或群角色。临时调整单个已知会话时优先用 SQLite CLI，不必改 YAML。资源改名时同步检查角色引用；已持久化的任务还带旧资源快照，改名或改定义可能使旧任务无法通过复核。旧权限格式仍兼容，迁移到 `access` 时要重新绑定旧的 SQLite 权限例外。
+3. 按用户指定设置默认、私聊或群角色。临时调整单个已知会话时优先用 SQLite CLI，不必改 YAML。资源改名时同步检查角色引用；已持久化的任务还带旧资源快照，改名或改定义可能使旧任务无法通过复核。
 
 未知会话 ID 时，从程序目录执行 `.venv/bin/python -m bridge.main --discover wecom-a`（换成实际账号 ID）。一个 Bot 同时只允许一条长连接：如果该 Bot 已在运行，先征得用户同意暂停现有服务。认证后请用户私聊发送「识别ID」，或在目标群 `@` 机器人发送「识别ID」。识别模式只在终端显示 ID，不使用审核接口、不派发任务，也不会自动授权。用 `Ctrl+C` 退出后恢复原服务。
 
@@ -181,7 +183,7 @@ npm --prefix webui run build
 
    需要开机后无人登录也能运行时，确认 `loginctl show-user "$(id -un)" -p Linger` 显示 `Linger=yes`；必要时由具备权限的操作者执行 `loginctl enable-linger "$(id -un)"`。OpenCode 自身也需要能在开机后启动。若非登录终端报用户总线不可用，确认用户运行时目录和总线实际存在，然后在该用户下设置 `export XDG_RUNTIME_DIR="/run/user/$(id -u)"` 再试 `systemctl --user`。
 
-3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。验收图片功能时，再在私聊直接发一张图，或把截图和问题放在同一条消息里，核对回复是否读到了图中内容。
+3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。在 OpenCode Web 中打开对应会话，新提交的消息应以原文开头，资源清单只显示引用。验收图片功能时，再在私聊直接发一张图，或把截图和问题放在同一条消息里，核对回复是否读到了图中内容。
 
    ```sh
    journalctl --user -u why-not-ask-bot -n 60 --no-pager

@@ -24,8 +24,10 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
     async def scenario():
         manager = admin.Manager(tmp_path.resolve())
         raw = {
-            "accounts": [{"id": "wecom-demo", "bot_id": "test-bot", "secret": "test-bot-secret", "enabled": True},
-                         {"id": "wecom-disabled", "bot_id": "another-bot", "secret_env": "legacy-secret"}],
+            "accounts": [{"id": "wecom-demo", "bot_id": "test-bot", "secret": "test-bot-secret", "enabled": True,
+                          "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}},
+                         {"id": "wecom-disabled", "bot_id": "another-bot", "secret_env": "legacy-secret",
+                          "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
             "classifier": {"api_key": "test-classifier-key"},
         }
         manager.path.write_text(json.dumps(raw), encoding="utf-8")
@@ -67,7 +69,8 @@ def test_markdown_preview_reads_only_configured_file_and_effective_prompt(tmp_pa
     private = manager.path.with_name("private.md")
     private.write_text("private data", encoding="utf-8")
     raw = {"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot",
-                         "default_reply_style_markdown_path": str(path)}]}
+                         "default_reply_style_markdown_path": str(path),
+                         "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}]}
     manager.path.write_text(json.dumps(raw), encoding="utf-8")
     token = {"Authorization": "Bearer preview-token"}
     style = "/api/bots/wecom-a/reply-style"
@@ -193,7 +196,8 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
     home = tmp_path.resolve()
     manager = admin.Manager(home)
     manager.path.write_text(json.dumps({
-        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True}],
+        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
+                      "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
         "classifier": {"model": "historical-model", "api_key": "fixture-key"},
     }), encoding="utf-8")
     config = manager.validate_config(manager.raw())
@@ -272,7 +276,8 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
         monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode())
         monkeypatch.setattr(admin, "bridge_runtime", runtime)
         manager = admin.Manager(tmp_path.resolve())
-        manager.path.write_text(json.dumps({"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True}],
+        manager.path.write_text(json.dumps({"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
+                       "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
                        "classifier": {"api_key": "fixture-key"},
                        "opencode": {"default_model": "local/test"}}), encoding="utf-8")
         await manager.resume()

@@ -16,8 +16,6 @@ import type { BotDetail, BotRow, Page } from '../types';
 const { Text } = Typography;
 
 const SUMMARY_KEYS = ['id', 'channel', 'bot_id', 'enabled', 'connection', 'has_secret', 'default_reply_style_markdown_path'];
-// Account fields of the pre-RBAC permission format; with `access` present they are inert model defaults.
-const LEGACY_KEYS = ['default_access', 'default_permissions', 'members', 'roles', 'direct_chats', 'groups', 'targets', 'skills'];
 
 const RENDERERS = (botId: string): Record<string, FieldRenderer> => ({
   channel: (value) => <>{channelLabel(typeof value === 'string' ? value : null)}</>,
@@ -80,30 +78,21 @@ function ConnectionLegend() {
 }
 
 function BotDetailBody({ detail }: { detail: BotDetail }) {
-  const access = detail.access;
-  const usesAccess = isPlainObject(access);
   const scalars: Record<string, unknown> = {};
-  const legacy: Record<string, unknown> = {};
   const others: Array<[string, unknown]> = [];
   for (const key of SUMMARY_KEYS) {
     if (key in detail) scalars[key] = detail[key];
   }
   for (const [key, value] of Object.entries(detail)) {
     if (key in scalars || key === 'access') continue;
-    if (LEGACY_KEYS.includes(key)) {
-      if (!usesAccess) legacy[key] = value;
-      continue;
-    }
     if (isScalar(value) && !isLongText(value)) scalars[key] = value;
     else others.push([key, value]);
   }
   return (
     <Flex vertical gap="middle">
       <ConfigObject value={scalars} renderers={RENDERERS(detail.id)} />
-      {usesAccess ? (
-        <ConfigSection fieldKey="access" value={access} />
-      ) : Object.keys(legacy).length > 0 ? (
-        <ConfigSection fieldKey="legacy" value={legacy} />
+      {isPlainObject(detail.access) ? (
+        <ConfigSection fieldKey="access" value={detail.access} />
       ) : (
         <Text type="secondary">未配置权限。</Text>
       )}

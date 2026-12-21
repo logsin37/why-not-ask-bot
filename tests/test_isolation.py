@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridge.config import Config
-from bridge.domain import Account, DeliveryRejected, Grant, InboundMessage, NotSent
+from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding
 from bridge.media import ImageError, ImageSizeError
 from bridge.review import ReviewDecision, Reviewer
 from bridge.service import Bridge
@@ -36,7 +36,8 @@ class AllowReviewer:
         return ReviewDecision(verdict="allow", reason_code="safe")
 
 
-def make_account(name, *, role=None, groups=None, enabled=True):
+def make_account(name, *, enabled=True, default_role="chat", group_roles=None, direct_roles=None,
+                 roles=None, resources=None):
     return Account(
         id=name,
         bot_id=f"bot-{name}",
@@ -44,17 +45,13 @@ def make_account(name, *, role=None, groups=None, enabled=True):
         channel="wecom",
         enabled=enabled,
         external_tenant=f"tenant-{name}",
-        members={"user-shared": "member"},
-        roles={"member": Grant(answer=True) if role is None else role},
-        direct_chats=["user-shared"],
-        groups={
-            "group-shared": Grant(answer=True),
-            "other-group": Grant(answer=True),
-            "group-one": Grant(answer=True),
-            "group-two": Grant(answer=True),
-        }
-        if groups is None
-        else groups,
+        access={
+            "resources": resources or {},
+            "roles": roles or {"chat": {"resources": []}},
+            "default_role": default_role,
+            "direct_roles": direct_roles or {},
+            "group_roles": group_roles or {},
+        },
     )
 
 
@@ -171,8 +168,9 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
         async def supports_images(self, model):
             return case != "text_model"
 
-        async def prepare(self, session_id, directory, model, permissions, owner):
-            pass
+        async def prepare(self, session_id, directory, model, permissions, owner=None, **kwargs):
+            self.directory = directory
+            self.permissions = permissions
 
         async def submit(self, session_id, message_id, text, *, files):
             from urllib.parse import urlsplit
@@ -181,7 +179,7 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
             assert len(files) == 1
             image_path = Path(url2pathname(urlsplit(files[0]["uri"]).path))
             assert image_path.read_bytes() == b"fixture image bytes"
-            delivered.append((json.loads(text.split("\n", 1)[1]), image_path))
+            delivered.append((text, image_path))
 
         async def result(self, session_id, message_id):
             return "截图已读取。"
@@ -242,8 +240,8 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
                             assert not delivered
                             assert "执行模型不支持图片" in outbox_text(bridge.store, seq)
                         else:
-                            (payload, image_path), = delivered
-                            assert payload["text"] == text
+                            (prompt, image_path), = delivered
+                            assert prompt.splitlines()[0] == text
                             assert not image_path.exists()
                             assert "截图已读取" in outbox_text(bridge.store, seq)
                 assert not bridge.store.runnable(account.id)
@@ -297,8 +295,8 @@ def test_shared_ids_are_deduplicated_per_account_and_sessions_are_independent(tm
 
 def test_role_grants_are_evaluated_per_account(tmp_path):
     async def scenario():
-        alpha = make_account("alpha", role=Grant(answer=True))
-        beta = make_account("beta", role=Grant(answer=False))
+        alpha = make_account("alpha")
+        beta = make_account("beta", default_role=None)
         bridge = make_bridge(tmp_path, [alpha, beta])
         try:
             # 相同 user ID、群 ID、消息 ID，授权结果由各自账号角色决定。
@@ -320,7 +318,7 @@ def test_role_grants_are_evaluated_per_account(tmp_path):
 def test_group_grants_are_evaluated_per_account(tmp_path):
     async def scenario():
         alpha = make_account("alpha")
-        beta = make_account("beta", groups={"other-group": Grant(answer=True)})
+        beta = make_account("beta", default_role=None, group_roles={"other-group": "chat"})
         bridge = make_bridge(tmp_path, [alpha, beta])
         try:
             # beta 没有 group-shared 的群授权，即使成员角色相同也不能接单。
@@ -688,14 +686,13 @@ def test_recovery_separates_undispatched_and_possibly_submitted_tasks(tmp_path):
 def test_live_db_denial_blocks_dispatch_and_result_delivery(tmp_path):
     async def scenario():
         account = make_account("alpha")
-        account.default_access = True
         bridge = make_bridge(tmp_path, [account])
         admin = Store(tmp_path / "bridge.sqlite")
         try:
             queued = accepted_task(bridge.store, await admit(bridge, account, message(account, "queued")))
             done = accepted_task(bridge.store, await admit(bridge, account, message(account, "done")))
             bridge.store.finish(task(bridge.store, done), "succeeded", "结果正文", result="结果正文")
-            admin.set_access_override(account.id, "group", SHARED_GROUP, Grant())
+            admin.set_access_override(account.id, "group", SHARED_GROUP, RoleBinding(role=None))
             assert not bridge.receive(message(account, "new"))
 
             # No OpenCode client is configured. Revocation must stop dispatch before any call.
