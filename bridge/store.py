@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS inbox (
     payload TEXT NOT NULL, received REAL NOT NULL, processed INTEGER NOT NULL DEFAULT 0,
     reason TEXT, UNIQUE(account_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS inbox_images (
+    inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq), sources TEXT, files TEXT
+);
 CREATE TABLE IF NOT EXISTS review_calls (
     id INTEGER PRIMARY KEY, inbox_seq INTEGER REFERENCES inbox(seq),
     model TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, request_options TEXT NOT NULL,
@@ -130,13 +133,28 @@ class Store:
         """, (account_id,)).fetchall()
 
     def receive(self, message: InboundMessage) -> bool:
+        payload = asdict(message)
+        sources = payload.pop("image_sources")
+        if not message.has_images:
+            payload.pop("has_images")  # Keep the existing text-only payload format.
         with self.db:
             row = self.db.execute("""
                 INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received)
                 VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO NOTHING
             """, (message.account_id, message.message_id, message.chat_type, message.chat_id,
-                  json.dumps(asdict(message), ensure_ascii=False), time.time()))
+                  json.dumps(payload, ensure_ascii=False), time.time()))
+            if row.rowcount and sources:
+                self.db.execute("INSERT INTO inbox_images(inbox_seq,sources) VALUES (?,?)",
+                                (row.lastrowid, json.dumps(sources)))
         return bool(row.rowcount)
+
+    def image_sources(self, seq: int) -> list[dict[str, str]]:
+        row = self.db.execute("SELECT sources FROM inbox_images WHERE inbox_seq=?", (seq,)).fetchone()
+        return json.loads(row["sources"]) if row and row["sources"] else []
+
+    def image_files(self, seq: int) -> list[str]:
+        row = self.db.execute("SELECT files FROM inbox_images WHERE inbox_seq=?", (seq,)).fetchone()
+        return json.loads(row["files"]) if row and row["files"] else []
 
     def pending_inbox(self, account_id: str):
         return self.db.execute("SELECT * FROM inbox WHERE account_id=? AND processed=0 ORDER BY seq LIMIT 100",
@@ -174,11 +192,12 @@ class Store:
                     task_id: str | None = None):
         with self.db:
             self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
+            self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (seq,))
             if response:
                 self._outbox(seq, "reply", response, reply_ref, task_id)
 
     def accept(self, seq: int, message: InboundMessage, decision: Decision | ResourceDecision, model: str, parent_id: str | None,
-               write_paths: list[str], target_scope: dict):
+               write_paths: list[str], target_scope: dict, *, images: list[str] | None = None):
         chat_key = hashlib.sha256(json.dumps(message.chat, ensure_ascii=False).encode()).hexdigest()
         task_id = "t-" + uuid4().hex[:16]
         with self.db:
@@ -193,6 +212,11 @@ class Store:
                   "msg_" + uuid4().hex, chat["session_id"], parent_id, message.text,
                   json.dumps(target_scope, ensure_ascii=False), json.dumps(write_paths)))
             self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=?", (seq,))
+            if images:
+                self.db.execute("""
+                    INSERT INTO inbox_images(inbox_seq,files) VALUES (?,?)
+                    ON CONFLICT(inbox_seq) DO UPDATE SET sources=NULL, files=excluded.files
+                """, (seq, json.dumps(images)))
             self._outbox(seq, "accepted", f"已受理 {task_id}。查询：/任务 {task_id}", message.reply_ref, task_id)
         return task_id
 
@@ -258,6 +282,7 @@ class Store:
             state = self.state(task["id"])
             if state == "queued":
                 self.db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (task["id"],))
+                self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
                 response = f"{task['id']} 已取消。"
             elif state in {"running", "uncertain", "cancelling"}:
                 self.db.execute("UPDATE tasks SET state='cancelling' WHERE id=?", (task["id"],))
@@ -271,6 +296,8 @@ class Store:
                notify: bool = True):
         with self.db:
             self.db.execute("UPDATE tasks SET state=?, result=?, detail=? WHERE id=?", (state, result, detail, task["id"]))
+            if state in {"succeeded", "failed", "cancelled"}:
+                self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
             if notify:
                 exists = self.db.execute("SELECT 1 FROM outbox WHERE inbox_seq=? AND kind='final'", (task["seq"],)).fetchone()
                 if not exists:

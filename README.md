@@ -1,6 +1,6 @@
 # Why Not Ask Bot
 
-运行在工作站上的 Bot 桥接器。让同事在企业微信里给机器人发文本委托，由桥接器审核，再交给本机 OpenCode V2 的 `build` 执行，结果回到原会话。
+运行在工作站上的 Bot 桥接器。让同事在企业微信里给机器人发文本、图片或图文委托，由桥接器审核，再交给本机 OpenCode V2 的 `build` 执行，结果回到原会话。
 
 [项目与架构](#一项目与架构) · [AI 配置与运维指南](#二ai-配置与运维指南)
 
@@ -9,6 +9,7 @@
 ### 能做什么
 
 - 支持企微私聊和群聊 `@`，通过官方 SDK 建立长连接，工作站无需暴露公网回调端口。一套后台可管理多个独立 Bot 账号，每个 Bot 使用自己的凭据、资源、角色和会话；飞书、钉钉暂未接入。
+- 私聊可直接发截图；私聊和群聊 `@` 都可把说明和截图一起发。支持 PNG、JPEG、GIF 和 WebP，每条最多 5 张。从 `v0.4.2` 起，Bridge 会按需缩小或压缩静态图片，审核和执行使用同一份处理后的图像。审核与执行模型都需要支持图片输入。
 - 复用已运行的 OpenCode 服务、模型、工具、Skill 和 MCP。桥接器只给自己管理的 `sessionID` 下发权限，个人 OpenCode 会话继续使用原权限。可在 OpenCode Web 查看机器人会话记录；桥接运行任务时，避免在同一机器人会话同时发消息。
 - 收到任务编号后，可以查询状态和结果、请求取消，或基于先前任务继续委托。工作站上可用 systemd 用户服务常驻。
 
@@ -16,7 +17,7 @@
 
 ```mermaid
 flowchart LR
-    W[企微私聊或群聊] -->|文本长连接| I[桥接器：校验账号、会话和任务归属]
+    W[企微私聊或群聊] -->|长连接| I[桥接器：校验账号、会话和任务归属]
     I -->|本轮委托| C[DeepSeek 或兼容安全审核接口]
     C -->|放行或拦截| B[桥接器：按角色授权并排队]
     B -->|角色权限、固定限制与委托| O[本机 OpenCode V2 build]
@@ -104,6 +105,7 @@ opencode api get /api/info
 | 路径 | 内容 |
 | --- | --- |
 | [`bridge/wecom.py`](bridge/wecom.py) | 企微长连接、回调身份检查、回复和主动推送 |
+| [`bridge/media.py`](bridge/media.py) | 企微图片下载、解密、大小检查与缩放 |
 | [`bridge/config.py`](bridge/config.py)、[`bridge/policy.py`](bridge/policy.py) | 配置校验、RBAC 与 OpenCode 规则编译 |
 | [`bridge/review.py`](bridge/review.py) | 安全审核规则、调用与结果校验 |
 | [`bridge/service.py`](bridge/service.py)、[`bridge/store.py`](bridge/store.py) | 任务队列、授权复查、状态和消息投递 |
@@ -119,7 +121,7 @@ npm --prefix webui run build
 .venv/bin/pytest -q
 ```
 
-自动化测试覆盖策略、账号隔离、任务状态、企微适配、ID 识别及管理台认证、分页和发布打包。测试通过与真实企微收发验证是两个独立结果。
+自动化测试覆盖策略、账号隔离、任务状态、企微适配、大图处理和超限回执、ID 识别及管理台认证、分页和发布打包。测试通过与真实企微收发验证是两个独立结果。
 
 ## 二、AI 配置与运维指南
 
@@ -179,7 +181,7 @@ npm --prefix webui run build
 
    需要开机后无人登录也能运行时，确认 `loginctl show-user "$(id -un)" -p Linger` 显示 `Linger=yes`；必要时由具备权限的操作者执行 `loginctl enable-linger "$(id -un)"`。OpenCode 自身也需要能在开机后启动。若非登录终端报用户总线不可用，确认用户运行时目录和总线实际存在，然后在该用户下设置 `export XDG_RUNTIME_DIR="/run/user/$(id -u)"` 再试 `systemctl --user`。
 
-3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。
+3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。验收图片功能时，再在私聊直接发一张图，或把截图和问题放在同一条消息里，核对回复是否读到了图中内容。
 
    ```sh
    journalctl --user -u why-not-ask-bot -n 60 --no-pager
@@ -189,6 +191,8 @@ npm --prefix webui run build
    ```
 
 配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题可在管理台打开「Bot → 审核记录」详情，也可查 `state/bridge.sqlite` 的 `review_calls`。`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，历史管理页测试的该字段为空。自 v0.4.1 起，`review_payloads` 保存请求体（含提示词、委托和引用）与上游响应体（含上游返回的 `reasoning_content`）。写入前脱敏当前服务使用的凭据和响应中的凭据字段，请求头、响应头不入库。旧记录继续展示已有的调用参数、状态和结构化结论。工具被拒绝时核对角色资源和固定规则。
+
+图片下载或处理失败时，查 `logs/bridge.log` 中的「图片读取失败」；这类失败发生在送审前。单张下载上限为 100 MiB，按企微返回的加密数据计；动图保留原文件，单张最多 20 MiB、最长边 8192 像素，所有图片处理后合计最多 35 MiB。超限回执会指出哪张图触发限制，并提示裁剪、压缩或分开发送。审核请求记录保留图片附件项，隐藏图片数据。
 
 #### 公网反代配置
 

@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 from aibot import WSClient, WSClientOptions, WsCmd, generate_req_id
 
 from .domain import Account, DeliveryRejected, InboundMessage, NotSent
+from .media import MAX_IMAGES, valid_image_source
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +84,29 @@ def _quote_text(quote: Any) -> str | None:
                      for item in (items if isinstance(items, list) else []) if isinstance(item, dict))
     content = "\n".join(part for part in parts if part)
     return content[:MAX_QUOTE_CHARS] or None
+
+
+def _message_content(body: dict) -> tuple[str, list[dict[str, str]] | None]:
+    """None 表示纯文本；空列表表示图片回调不完整，不能只执行其中的文字。"""
+    if body["msgtype"] == "text":
+        return _text(_mapping(body.get("text")).get("content")), None
+    items = [body] if body["msgtype"] == "image" else _mapping(body.get("mixed")).get("msg_item")
+    if not isinstance(items, list) or not items:
+        return "", []
+    parts, sources = [], []
+    for item in items:
+        item = _mapping(item)
+        if item.get("msgtype") == "text":
+            parts.append(_text(_mapping(item.get("text")).get("content")))
+        elif item.get("msgtype") == "image":
+            image = _mapping(item.get("image"))
+            url, aeskey = _text(image.get("url")), _text(image.get("aeskey"))
+            if len(sources) >= MAX_IMAGES or not valid_image_source(url, aeskey):
+                return "", []
+            sources.append({"url": url, "aeskey": aeskey})
+        else:
+            return "", []
+    return "\n".join(part for part in parts if part), sources or None
 
 
 async def _wait_any(events: tuple[asyncio.Event, ...], timeout: float) -> None:
@@ -433,11 +457,11 @@ class WeCom:
                 log.error("wecom 连接被新连接替换 account=%s：每个机器人同时只能保持一个长连接", self.account.id)
 
     def _on_frame(self, session: _Session, frame) -> None:
-        """把已认证连接上的文本回调同步交给 receive，回调异常只记录，不影响连接。"""
+        """把已认证连接上的文本、图片和图文回调同步交给 receive。"""
         if not isinstance(frame, dict) or frame.get("cmd") != WsCmd.CALLBACK or not self._live(session):
             return
         body = frame.get("body")
-        if not isinstance(body, dict) or body.get("msgtype") != "text":
+        if not isinstance(body, dict) or body.get("msgtype") not in ("text", "image", "mixed"):
             return
         if "compat_info" in body:
             log.info("wecom 忽略非普通用户消息 account=%s source=%s",
@@ -462,32 +486,37 @@ class WeCom:
         sender = _text(_mapping(body.get("from")).get("userid"))
         message_id = _text(body.get("msgid"))
         reply_ref = _text(_mapping(frame.get("headers")).get("req_id"))
-        content = _text(_mapping(body.get("text")).get("content"))
         if (not isinstance(chat_type, str) or chat_type not in CHAT_TYPE_CODE
                 or not all(ID.match(value) for value in (sender, message_id, reply_ref))):
             log.warning("wecom 忽略字段不完整的消息 account=%s chattype=%s", account, self._redact(chat_type)[:64])
             return None
+        if body["msgtype"] == "image" and chat_type != "single":
+            return None  # 普通用户的纯图片回调只支持私聊。
         # 主动推送到单聊只能用 userid，单聊会话标识固定取发送者；群聊用平台返回的 chatid。
         chat_id = _text(body.get("chatid")) if chat_type == "group" else sender
         if not ID.match(chat_id):
             log.warning("wecom 忽略缺少会话标识的消息 account=%s", account)
             return None
+        content, sources = _message_content(body)
         try:
             size = len(content.encode("utf-8"))
         except UnicodeEncodeError:
             size = MAX_INBOUND_BYTES + 1
         if size > MAX_INBOUND_BYTES:
             log.info("wecom 忽略超长消息 account=%s bytes=%d", account, size)
-            return None
+            if sources is None:
+                return None
+            content, sources = "", []
         if chat_type == "group":
             content = self._strip_mention(content)
-        if not content.strip():
+        if not content.strip() and sources is None:
             log.info("wecom 忽略空消息 account=%s", account)
             return None
         _remember(session.req_ids, reply_ref, True)
         return InboundMessage(account_id=account, message_id=message_id, chat_type=chat_type, chat_id=chat_id,
                               sender_id=sender, text=content, reply_ref=reply_ref,
-                              quote_text=_quote_text(body.get("quote")))
+                              quote_text=_quote_text(body.get("quote")), has_images=sources is not None,
+                              image_sources=sources)
 
     def _strip_mention(self, text: str) -> str:
         """去掉群消息开头 @机器人 的展示前缀，其他位置的 @ 不动。

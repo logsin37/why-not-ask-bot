@@ -89,6 +89,15 @@ class OpenCode:
             models = _data(await self._request("get", "/api/model"), list)
         return info["version"], models
 
+    async def supports_images(self, model: str) -> bool:
+        ref = _model_ref(model)
+        try:
+            _, models = await self.inspect()
+        except (TimeoutError, OpenCodeError):
+            raise OpenCodeError("无法查询执行模型的图片能力") from None
+        return any(item.get("id") == ref["id"] and item.get("providerID") == ref["providerID"]
+                   and "image" in item.get("capabilities", {}).get("input", []) for item in models)
+
     async def _request(self, method: str, path: str, body: dict | None = None):
         if self.client is not None:
             try:
@@ -293,7 +302,7 @@ class OpenCode:
                 raise OpenCodeUncertain(str(exc)) from exc
             raise
 
-    async def submit(self, session_id: str, message_id: str, text: str) -> None:
+    async def submit(self, session_id: str, message_id: str, text: str, *, files: list[dict] | None = None) -> None:
         _id(session_id, "ses")
         _id(message_id, "msg_")
         prepared = self._prepared.get(session_id)
@@ -309,14 +318,24 @@ class OpenCode:
                 if session.get("model") != ref or session.get("permissions", []) != rules:
                     raise OpenCodeError("OpenCode 会话模型或权限已变更")
                 marker = {_BRIDGE: session_id}
-                item = _data(await self._request("post", f"/api/session/{session_id}/prompt", {
+                request = {
                     "id": message_id, "text": text, "delivery": "queue", "metadata": marker,
-                }), dict)
+                }
+                if files:
+                    request["files"] = files
+                item = _data(await self._request("post", f"/api/session/{session_id}/prompt", request), dict)
                 payload = item.get("payload")
                 if (item.get("id") != message_id or item.get("sessionID") != session_id
                         or item.get("type") != "user" or not isinstance(payload, dict)
                         or payload.get("text") != text or payload.get("metadata") != marker):
                     raise OpenCodeUncertain("OpenCode 返回的提交回执与本轮消息不匹配")
+                if files:
+                    attached = payload.get("files")
+                    if not isinstance(attached, list) or len(attached) != len(files) or any(
+                        not isinstance(part, dict) or not str(part.get("mime", "")).startswith("image/")
+                        or not part.get("data") for part in attached
+                    ):
+                        raise OpenCodeUncertain("OpenCode 未确认本轮图片附件")
         except TimeoutError:
             raise OpenCodeUncertain("OpenCode 提交超时，消息可能已入库") from None
         except _APIError as exc:

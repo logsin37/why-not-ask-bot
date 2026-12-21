@@ -115,7 +115,7 @@ async def discover(account: Account, secret: str):
     stopping = shutdown_event()
 
     def report(message: InboundMessage):
-        if message.text.strip() != "识别ID":
+        if message.has_images or message.text.strip() != "识别ID":
             return
         userid = json.dumps(message.sender_id)
         if message.chat_type == "group":

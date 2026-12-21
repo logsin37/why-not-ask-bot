@@ -1,6 +1,6 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, field_validator, model_validator
@@ -182,6 +182,8 @@ class InboundMessage:
     reply_ref: str | None = None
     quote_text: str | None = None
     quoted_message_id: str | None = None
+    has_images: bool = False
+    image_sources: list[dict[str, str]] | None = field(default=None, repr=False, compare=False)
 
     @property
     def chat(self) -> tuple[str, str, str]:

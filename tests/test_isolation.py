@@ -7,10 +7,14 @@
 """
 
 import asyncio
+import base64
+import json
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
+from aibot import WsCmd
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -18,9 +22,11 @@ if str(ROOT) not in sys.path:
 
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, Grant, InboundMessage, NotSent
-from bridge.review import ReviewDecision
+from bridge.media import ImageError, ImageSizeError
+from bridge.review import ReviewDecision, Reviewer
 from bridge.service import Bridge
 from bridge.store import Store
+from bridge.wecom import WeCom, _Session
 
 SHARED_GROUP = "group-shared"
 
@@ -130,6 +136,122 @@ def task(store, task_id):
     row = store.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     assert row is not None
     return row
+
+
+@pytest.mark.parametrize("case", ["image", "mixed", "blocked", "bad_source", "download_failed", "too_large", "text_model"])
+def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
+    image = "data:image/png;base64," + base64.b64encode(b"fixture image bytes").decode()
+    source = {
+        "url": "https://ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com/image?sign=fixture-signature",
+        "aeskey": base64.b64encode(bytes(32)).decode(),
+    }
+    caption = "请解释截图里的报错"
+    sent, delivered = [], []
+    size_reply = "第 1 张图片超过 100 MiB 下载上限（下载大小约 110.00 MiB）。请裁剪或压缩后再发。"
+
+    async def download(sources):
+        assert sources == [source]
+        if case == "download_failed":
+            raise ImageError("图片下载失败")
+        if case == "too_large":
+            raise ImageSizeError(size_reply)
+        return [image]
+
+    def upstream(request):
+        sent.append(json.loads(request.content))
+        decision = {"verdict": "allow", "reason_code": "safe"}
+        if case == "blocked":
+            decision = {"verdict": "block", "reason_code": "credential_access", "reason": "请求披露凭据"}
+        return httpx.Response(200, json={"choices": [
+            {"finish_reason": "stop", "message": {"content": json.dumps(decision),
+                                                  "reasoning_content": f"attachment dump: {image.split(',')[1]}"}}
+        ]})
+
+    class VisionExecutor:
+        async def supports_images(self, model):
+            return case != "text_model"
+
+        async def prepare(self, session_id, directory, model, permissions, owner):
+            pass
+
+        async def submit(self, session_id, message_id, text, *, files):
+            from urllib.parse import urlsplit
+            from urllib.request import url2pathname
+
+            assert len(files) == 1
+            image_path = Path(url2pathname(urlsplit(files[0]["uri"]).path))
+            assert image_path.read_bytes() == b"fixture image bytes"
+            delivered.append((json.loads(text.split("\n", 1)[1]), image_path))
+
+        async def result(self, session_id, message_id):
+            return "截图已读取。"
+
+    async def scenario():
+        account = make_account("vision")
+        bridge = make_bridge(tmp_path, [account], VisionExecutor())
+        channel = WeCom(account, "fixture-secret", bridge.receive)
+        session = _Session(None)
+        session.authenticated = True
+        channel._session = session
+        body = {"msgid": "fixture-message", "aibotid": account.bot_id, "from": {"userid": "user-shared"}}
+        if case == "image":
+            body.update(chattype="single", msgtype="image", image=source)
+        else:
+            attachment = {**source, "aeskey": "invalid"} if case == "bad_source" else source
+            body.update(chattype="group", chatid=SHARED_GROUP, msgtype="mixed", mixed={"msg_item": [
+                {"msgtype": "text", "text": {"content": f"@Bot {caption}"}},
+                {"msgtype": "image", "image": attachment},
+            ]})
+        frame = {"cmd": WsCmd.CALLBACK, "headers": {"req_id": "fixture-request"}, "body": body}
+        monkeypatch.setattr("bridge.service.download_images", download)
+
+        try:
+            async with httpx.AsyncClient(base_url="https://review.invalid", transport=httpx.MockTransport(upstream)) as client:
+                bridge.reviewer = Reviewer(client, bridge.config.classifier, bridge.store)
+                channel._on_frame(session, frame)
+                channel._on_frame(session, frame)
+                row, = bridge.store.pending_inbox(account.id)
+                assert source["url"] not in row["payload"]
+                seq = row["seq"]
+                await bridge.admit(account, row)
+                if case in {"bad_source", "download_failed", "too_large"}:
+                    assert reason(bridge.store, seq) == "image_error"
+                    if case == "too_large":
+                        assert outbox_text(bridge.store, seq) == size_reply
+                    else:
+                        assert "图片无法读取" in outbox_text(bridge.store, seq)
+                    assert not sent
+                else:
+                    parts = sent[0]["messages"][1]["content"]
+                    text = json.loads(parts[0]["text"])["text"]
+                    if case == "image":
+                        assert "请说明图片" in text
+                    else:
+                        assert text == caption
+                    assert parts[1] == {"type": "image_url", "image_url": {"url": image}}
+                    audit = bridge.store.db.execute("SELECT request_json,provider_response_json FROM review_payloads").fetchone()
+                    assert "[图片数据已隐藏]" in audit["request_json"] and image not in audit["request_json"]
+                    assert image.split(",")[1] not in audit["provider_response_json"]
+                    if case == "blocked":
+                        assert outbox_text(bridge.store, seq) == "您的请求未通过安全校验，拒绝执行。"
+                    else:
+                        runnable, = bridge.store.runnable(account.id)
+                        assert bridge.store.image_sources(seq) == []
+                        await bridge.execute_task(account, runnable)
+                        if case == "text_model":
+                            assert not delivered
+                            assert "执行模型不支持图片" in outbox_text(bridge.store, seq)
+                        else:
+                            (payload, image_path), = delivered
+                            assert payload["text"] == text
+                            assert not image_path.exists()
+                            assert "截图已读取" in outbox_text(bridge.store, seq)
+                assert not bridge.store.runnable(account.id)
+                assert bridge.store.image_sources(seq) == bridge.store.image_files(seq) == []
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
 
 
 def test_shared_ids_are_deduplicated_per_account_and_sessions_are_independent(tmp_path):
