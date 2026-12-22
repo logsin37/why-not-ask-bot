@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -21,8 +22,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridge.config import Config
-from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding
+from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding, WeComIdentity
 from bridge.media import ImageError, ImageSizeError
+from bridge.opencode import OpenCodeError, OpenCodeInterrupted
 from bridge.review import ReviewDecision, Reviewer
 from bridge.service import Bridge
 from bridge.store import Store
@@ -172,7 +174,8 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
             self.directory = directory
             self.permissions = permissions
 
-        async def submit(self, session_id, message_id, text, *, files):
+        async def submit(self, session_id, message_id, text, *, files, before_send):
+            assert before_send()
             # 图片随请求以完整 base64 data URI 提交，不再落盘成 file:// 附件。
             assert len(files) == 1
             assert set(files[0]) == {"uri", "name"} and files[0]["name"] == "image-1.png"
@@ -217,7 +220,7 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
                 if case in {"bad_source", "download_failed", "too_large"}:
                     assert reason(bridge.store, seq) == "image_error"
                     if case == "too_large":
-                        assert outbox_text(bridge.store, seq) == size_reply
+                        assert outbox_text(bridge.store, seq).endswith("\n" + size_reply)
                     else:
                         assert "图片无法读取" in outbox_text(bridge.store, seq)
                     assert not sent
@@ -233,7 +236,7 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
                     assert "[图片数据已隐藏]" in audit["request_json"] and image not in audit["request_json"]
                     assert image.split(",")[1] not in audit["provider_response_json"]
                     if case == "blocked":
-                        assert outbox_text(bridge.store, seq) == "您的请求未通过安全校验，拒绝执行。"
+                        assert outbox_text(bridge.store, seq).endswith("\n您的请求未通过安全校验，拒绝执行。")
                     else:
                         runnable, = bridge.store.runnable(account.id)
                         assert bridge.store.image_sources(seq) == []
@@ -362,8 +365,80 @@ def test_review_block_and_error_do_not_create_tasks(tmp_path, review, expected):
             seq = await admit(bridge, account, message(account, "m1"))
             assert reason(bridge.store, seq) == expected
             assert not bridge.store.runnable(account.id)
+            receipt = bridge.store.next_delivery(account.id)
+            assert receipt["kind"] == "accepted" and receipt["task_id"] is None
+            bridge.store.delivery(receipt["seq"], "sent")
             assert bridge.store.next_delivery(account.id)["kind"] == "reply"
         finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["waiting", "identity", "image", "review"])
+def test_intake_can_be_cancelled_before_creating_execution_task(tmp_path, monkeypatch, stage):
+    async def scenario():
+        account = make_account("alpha")
+        if stage == "identity":
+            cli_dir = tmp_path / "wecom-cli"
+            cli_dir.mkdir()
+            account.wecom_identity = WeComIdentity(config_dir=str(cli_dir))
+        bridge = make_bridge(tmp_path, [account])
+        blocked, stopped = asyncio.Event(), asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            blocked.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        if stage == "identity":
+            cli = bridge.identity_cli(account)
+            monkeypatch.setattr(bridge, "registered", lambda *_: True)
+            monkeypatch.setattr(cli, "group_name", hold)
+        elif stage == "image":
+            monkeypatch.setattr("bridge.service.download_images", hold)
+        else:
+            bridge.reviewer.review = hold
+        incoming = message(account, "request")
+        if stage == "image":
+            incoming = replace(incoming, has_images=True, image_sources=[{"url": "fixture", "aeskey": "fixture"}])
+        request = post(bridge, account, incoming)
+        receipt = bridge.store.next_delivery(account.id)
+        assert receipt["inbox_seq"] == request["seq"] and receipt["kind"] == "accepted"
+        query, cancel = [line for line in receipt["text"].splitlines() if line.startswith("/")]
+        bridge.store.delivery(receipt["seq"], "sent")
+
+        loops = [asyncio.create_task(bridge.inbound_loop(account, control=True))]
+        if stage != "waiting":
+            loops.append(asyncio.create_task(bridge.inbound_loop(account)))
+        try:
+            if stage != "waiting":
+                await asyncio.wait_for(blocked.wait(), timeout=3)
+            query_row = post(bridge, account, message(account, "query", query))
+            other = message(account, "other-cancel", cancel)
+            denied = post(bridge, account, replace(other, sender_id="other-user"))
+            cancel_row = post(bridge, account, message(account, "cancel", cancel))
+            async with asyncio.timeout(3):
+                while reason(bridge.store, cancel_row["seq"]) != "cancel":
+                    await asyncio.sleep(0.01)
+            expected = {"waiting": "等待处理", "identity": "正在确认会话", "image": "正在处理图片", "review": "正在审核"}
+            assert expected[stage] in outbox_text(bridge.store, query_row["seq"])
+            assert reason(bridge.store, denied["seq"]) == "task_denied"
+            assert reason(bridge.store, request["seq"]) == "cancelled"
+            assert "已取消" in outbox_text(bridge.store, cancel_row["seq"])
+            if stage != "waiting":
+                await asyncio.wait_for(stopped.wait(), timeout=3)
+            await bridge.admit(account, request)  # 取消前已取到的队列快照不能重新开始处理。
+            assert bridge.store.image_sources(request["seq"]) == []
+            assert bridge.store.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+            followup = await admit(bridge, account, message(account, "query-after", query))
+            assert "已取消" in outbox_text(bridge.store, followup)
+        finally:
+            for loop in loops:
+                loop.cancel()
+            await asyncio.gather(*loops, return_exceptions=True)
             bridge.store.close()
 
     asyncio.run(scenario())
@@ -376,6 +451,12 @@ def test_task_commands_are_scoped_to_origin_account_and_chat(tmp_path):
         try:
             seq = await admit(bridge, alpha, message(alpha, "message-task"))
             task_id = accepted_task(bridge.store, seq)
+            receipt = outbox_text(bridge.store, seq)
+            commands = [line for line in receipt.splitlines() if line.startswith("/")]
+            assert "群聊先 @我" in receipt
+            assert commands == [
+                f"/任务 {task_id}", f"/取消 {task_id}",
+            ]
 
             # 另一账号即使复用相同群 ID 和消息 ID，也查不到、取消不了、续接不了。
             seq = await admit(
@@ -406,13 +487,23 @@ def test_task_commands_are_scoped_to_origin_account_and_chat(tmp_path):
             )
             assert reason(bridge.store, seq) == "task_denied"
 
-            # 原账号原会话查询成功。
-            seq = await admit(
-                bridge, alpha, message(alpha, "command-query", f"/任务 {task_id}")
-            )
+            # 同群非发起人，编号与格式正确也没有代管权限。
+            for verb in ("任务", "取消"):
+                incoming = message(alpha, f"other-sender-{verb}", f"/{verb} {task_id}")
+                seq = await admit(bridge, alpha, replace(incoming, sender_id="other-user"))
+                assert reason(bridge.store, seq) == "task_denied"
+                assert "原会话由任务发起人或获授权的代管人" in outbox_text(bridge.store, seq)
+            assert task(bridge.store, task_id)["state"] == "queued"
+
+            # 从受理回执复制的查询命令可以直接使用。
+            seq = await admit(bridge, alpha, message(alpha, "command-query", commands[0]))
             assert reason(bridge.store, seq) == "query"
-            assert task_id in outbox_text(bridge.store, seq)
-            assert "排队中" in outbox_text(bridge.store, seq)
+            assert f"{task_id} 排队中" in outbox_text(bridge.store, seq)
+
+            seq = await admit(bridge, alpha, message(alpha, "command-both", f"/任务 {task_id}\n/取消 {task_id}"))
+            assert reason(bridge.store, seq) == "task_denied"
+            assert "请单独发送" in outbox_text(bridge.store, seq)
+            assert bridge.store.db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
 
             # 原会话续接会生成带 parent_id 的新任务。
             seq = await admit(
@@ -424,12 +515,15 @@ def test_task_commands_are_scoped_to_origin_account_and_chat(tmp_path):
 
             # 原会话取消只影响目标任务。
             seq = await admit(
-                bridge, alpha, message(alpha, "command-cancel", f"/取消 {task_id}")
+                bridge, alpha, message(alpha, "command-cancel", commands[1])
             )
             assert reason(bridge.store, seq) == "cancel"
             assert task(bridge.store, task_id)["state"] == "cancelled"
             assert task(bridge.store, child_id)["state"] == "queued"
             assert "已取消" in outbox_text(bridge.store, seq)
+
+            seq = await admit(bridge, alpha, message(alpha, "command-cancel-again", f"/取消 {task_id}"))
+            assert outbox_text(bridge.store, seq) == f"{task_id} 已取消。"
 
             seq = await admit(
                 bridge, alpha, message(alpha, "command-query-after", f"/任务 {task_id}")
@@ -488,8 +582,8 @@ class BarrierOpenCode:
     async def prepare(self, session_id, directory, model, permissions, owner):
         return None
 
-    async def submit(self, session_id, message_id, text):
-        return None
+    async def submit(self, session_id, message_id, text, *, files, before_send):
+        return before_send()
 
     async def result(self, session_id, message_id):
         self.active += 1
@@ -501,6 +595,73 @@ class BarrierOpenCode:
         finally:
             self.active -= 1
         return f"answer:{session_id}"
+
+
+@pytest.mark.parametrize("stage", ["prepare", "preflight", "submit"])
+def test_cancellation_at_opencode_dispatch_boundary(tmp_path, stage):
+    class DispatchBarrier(BarrierOpenCode):
+        def __init__(self):
+            super().__init__()
+            self.release = asyncio.Event()
+            self.interrupted = asyncio.Event()
+            self.submissions = 0
+
+        async def prepare(self, *args):
+            if stage == "prepare":
+                self.started.set()
+                await self.release.wait()
+
+        async def submit(self, *args, before_send, **kwargs):
+            if stage == "preflight":
+                self.started.set()
+                await self.release.wait()
+            if not before_send():
+                return False
+            self.submissions += 1
+            self.started.set()
+            await self.release.wait()
+            return True
+
+        async def verify_owner(self, session_id, owner):
+            assert owner
+
+        async def interrupt(self, session_id):
+            self.interrupted.set()
+
+        async def result(self, *args):
+            await self.interrupted.wait()
+            raise OpenCodeInterrupted("interrupted")
+
+    async def scenario():
+        account = make_account("alpha")
+        engine = DispatchBarrier()
+        bridge = make_bridge(tmp_path, [account], engine)
+        canceller = asyncio.create_task(bridge.cancel_loop())
+        worker = None
+        try:
+            task_id = accepted_task(bridge.store, await admit(bridge, account, message(account, "request")))
+            row, = bridge.store.runnable(account.id)
+            assert bridge.store.change(task_id, "queued", "running")
+            await bridge.ready.acquire()
+            bridge.active_sessions.add(row["session_id"])
+            worker = asyncio.create_task(bridge.run_task(account, row, False))
+            await asyncio.wait_for(engine.started.wait(), timeout=3)
+            await admit(bridge, account, message(account, "cancel", f"/取消 {task_id}"))
+            assert bridge.store.state(task_id) == "cancelling"
+            assert not engine.interrupted.is_set()
+            engine.release.set()
+            await asyncio.wait_for(worker, timeout=3)
+            assert bridge.store.state(task_id) == "cancelled"
+            assert engine.submissions == int(stage == "submit")
+            assert engine.interrupted.is_set() is (stage == "submit")
+        finally:
+            workers = [canceller] + ([worker] if worker is not None else [])
+            for running in workers:
+                running.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            bridge.store.close()
+
+    asyncio.run(scenario())
 
 
 def test_distinct_sessions_execute_concurrently(tmp_path):
@@ -609,9 +770,45 @@ def test_stale_callback_switches_to_push_after_known_non_delivery(tmp_path):
     asyncio.run(scenario())
 
 
-def test_running_task_cancellation_waits_for_execution_to_stop(tmp_path):
-    from bridge.opencode import OpenCodeError
+@pytest.mark.parametrize("delivery", ["pending", "sending", "sent"])
+def test_cancel_after_completion_preserves_result_and_prevents_unsent_notifications(tmp_path, delivery):
+    async def scenario():
+        account = make_account("alpha")
+        bridge = make_bridge(tmp_path, [account])
+        try:
+            request_seq = await admit(bridge, account, message(account, "request"))
+            task_id = accepted_task(bridge.store, request_seq)
+            receipt = bridge.store.next_delivery(account.id)
+            bridge.store.delivery(receipt["seq"], "sent")
+            bridge.store.finish(task(bridge.store, task_id), "succeeded", "已完成。", result="保留的结果")
+            final = bridge.store.next_delivery(account.id)
+            bridge.store.delivery(final["seq"], delivery)
 
+            seq = await admit(bridge, account, message(account, "cancel", f"/取消 {task_id}"))
+            reply = outbox_text(bridge.store, seq)
+            assert ("待发送的通知已取消" in reply) is (delivery == "pending")
+            assert ("已停止后续重试" in reply) is (delivery == "sending")
+            expected = {"pending": "cancelled", "sending": "stop_retry", "sent": "sent"}[delivery]
+            assert bridge.store.delivery_status(task_id) == expected
+            if delivery == "sending":
+                # If the in-flight call reports NotSent, don't put it back in the retry queue.
+                assert bridge.store.delivery(final["seq"], "pending") == "cancelled"
+            assert bridge.store.next_delivery(account.id)["inbox_seq"] == seq
+            queried = await admit(bridge, account, message(account, "query", f"/任务 {task_id}"))
+            reply = outbox_text(bridge.store, queried)
+            assert "已完成" in reply and "保留的结果" in reply
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("result", "state"), [
+    (OpenCodeInterrupted("interrupted"), "cancelled"),
+    (OpenCodeError("upstream failure"), "failed"),
+    ("已完成的结果", "succeeded"),
+])
+def test_running_task_cancellation_waits_for_execution_to_stop(tmp_path, result, state):
     class InterruptibleOpenCode(BarrierOpenCode):
         def __init__(self):
             self.started = asyncio.Event()
@@ -630,7 +827,9 @@ def test_running_task_cancellation_waits_for_execution_to_stop(tmp_path):
             self.started.set()
             await self.interrupted.wait()
             await self.stopped.wait()
-            raise OpenCodeError("interrupted")
+            if isinstance(result, OpenCodeError):
+                raise result
+            return result
 
     async def scenario():
         account = make_account("alpha")
@@ -646,13 +845,14 @@ def test_running_task_cancellation_waits_for_execution_to_stop(tmp_path):
             bridge.active_sessions.add(row["session_id"])
             execution = asyncio.create_task(bridge.run_task(account, row, False))
             await asyncio.wait_for(opencode.started.wait(), timeout=3)
-            await admit(bridge, account, message(account, "cancel", f"/取消 {task_id}"))
+            seq = await admit(bridge, account, message(account, "cancel", f"/取消 {task_id}"))
+            assert "正在等待执行停止" in outbox_text(bridge.store, seq)
             await asyncio.wait_for(opencode.interrupted.wait(), timeout=3)
             assert opencode.calls == [row["session_id"]]
             assert bridge.store.state(task_id) == "cancelling"
             opencode.stopped.set()
             await asyncio.wait_for(execution, timeout=3)
-            assert bridge.store.state(task_id) == "cancelled"
+            assert bridge.store.state(task_id) == state
         finally:
             workers = [cancellation] + ([execution] if execution is not None else [])
             for worker in workers:
@@ -669,9 +869,14 @@ def test_recovery_separates_undispatched_and_possibly_submitted_tasks(tmp_path):
         bridge = make_bridge(tmp_path, [alpha, beta])
         unsubmitted = accepted_task(bridge.store, await admit(bridge, alpha, message(alpha, "first")))
         submitted = accepted_task(bridge.store, await admit(bridge, beta, message(beta, "first")))
+        cancelling = accepted_task(bridge.store, await admit(
+            bridge, alpha, message(alpha, "preparing", chat_id="other-group"),
+        ))
         assert bridge.store.change(unsubmitted, "queued", "running")
         assert bridge.store.change(submitted, "queued", "running")
         bridge.store.mark_submitted(submitted)
+        assert bridge.store.change(cancelling, "queued", "running")
+        await admit(bridge, alpha, message(alpha, "cancel-preparing", f"/取消 {cancelling}", chat_id="other-group"))
         bridge.store.close()
 
         store = Store(tmp_path / "bridge.sqlite")
@@ -680,6 +885,11 @@ def test_recovery_separates_undispatched_and_possibly_submitted_tasks(tmp_path):
             assert [row["id"] for row in store.runnable(alpha.id)] == [unsubmitted]
             assert [row["id"] for row in store.recoverable(beta.id)] == [submitted]
             assert store.runnable(beta.id) == []
+            row, = store.recoverable(alpha.id)
+            assert row["id"] == cancelling
+            recovered = Bridge(bridge.config, store, AllowReviewer(), None)
+            await recovered.collect(alpha, row, recovering=True)
+            assert store.state(cancelling) == "cancelled"
         finally:
             store.close()
 

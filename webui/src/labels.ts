@@ -57,10 +57,12 @@ export const DELIVERY_STATUS_TAGS: Record<string, TagSpec> = {
   sent: { text: '已发送', color: 'success' },
   failed: { text: '发送失败', color: 'error' },
   unconfirmed: { text: '发送未确认', color: 'warning' },
+  cancelled: { text: '已取消发送', color: 'default' },
+  stop_retry: { text: '发送中，已停止重试', color: 'warning' },
 };
 
 export const DELIVERY_KIND_LABELS: Record<string, string> = {
-  accepted: '受理通知',
+  accepted: '接收回执',
   reply: '回复',
   final: '结果通知',
 };

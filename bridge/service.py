@@ -11,19 +11,19 @@ from dataclasses import replace
 from pathlib import Path
 
 from .config import Config
-from .domain import DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
+from .domain import TASK_STATES, DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
 from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
 from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
-from .opencode import OpenCodeError, OpenCodeUncertain
+from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
 from .scope import CONTEXT_FILE, context_path, modified_at, publish
 from .store import Store
 
 log = logging.getLogger(__name__)
 TASK_COMMAND = re.compile(r"/(任务|结果|取消|继续)(?:\s+(t-[0-9a-f]{16}))?(?:\s+([\s\S]+))?")
-STATE = {"queued": "排队中", "running": "执行中", "cancelling": "正在取消", "uncertain": "执行状态待确认",
-         "succeeded": "已完成", "failed": "执行失败", "cancelled": "已取消"}
-DELIVERY = {"pending": "待发送", "sending": "发送中", "sent": "已发送", "failed": "发送失败", "unconfirmed": "发送未确认"}
+DELIVERY = {"pending": "待发送", "sending": "发送中", "sent": "已发送", "failed": "发送失败",
+            "unconfirmed": "发送未确认", "cancelled": "已取消发送", "stop_retry": "发送中，已停止重试"}
+INTAKE_STAGE = {"identity": "正在确认会话", "image": "正在处理图片", "review": "正在审核", "dispatch": "正在准备派发"}
 MAX_REPLY_BYTES = 20480  # WeCom Markdown messages, measured in UTF-8 bytes
 REPLY_WINDOW = 24 * 60 * 60  # WeCom ordinary-message callback reply window
 IMAGE_READ_ERROR = "这条消息的图片无法读取，请重新发送截图。"
@@ -257,6 +257,8 @@ class Bridge:
         self.ready = asyncio.Semaphore(config.parallel_tasks)
         self.active_sessions: set[str] = set()
         self.active_workers: set[asyncio.Task] = set()
+        self.active_intake: dict[int, asyncio.Task] = {}
+        self.preparing: dict[str, asyncio.Task] = {}
         self.submitted: set[str] = set()
         self.interrupting: set[str] = set()
         self.recover_after: dict[str, float] = {}
@@ -289,8 +291,12 @@ class Bridge:
         if account.wecom_identity is not None:
             # Freeze the gate result: a later userInit cannot release an earlier message.
             message = replace(message, identity_registered=registered, binding=binding_name(message, registered) is not None)
+        command = TASK_COMMAND.fullmatch(message.text.strip())
+        control = command is not None and command[1] != "继续"
+        task = (registered and not message.binding and not control
+                and (command is None or bool((command[2] or message.quoted_message_id) and (command[3] or message.has_images))))
         # 未登记者的普通消息只回登记引导，图片不进入附件队列。
-        return self.store.receive(message, images=registered)
+        return self.store.receive(message, images=registered, task=task, control=control)
 
     async def register_identity(self, account, message: InboundMessage, seq: int, name: str) -> None:
         """处理整条【userInit:企微姓名】：先核对授权 Bot，再检索并只认回调身份的唯一候选。"""
@@ -336,6 +342,8 @@ class Bridge:
     async def admit(self, account, row):
         message = InboundMessage(**json.loads(row["payload"]))
         seq = row["seq"]
+        if self.store.intake_cancelled(seq):
+            return
         if not admitted(account, message, self.store):
             failure = ("format", "rejected", "access_denied") if message.binding else None
             self.store.close_inbox(seq, "identity_denied", failure=failure)
@@ -343,6 +351,8 @@ class Bridge:
         await self.admit_message(account, message, seq)
 
     async def admit_message(self, account, message: InboundMessage, seq: int):
+        command = TASK_COMMAND.fullmatch(message.text.strip())
+        control = command is not None and command[1] != "继续"
         if account.wecom_identity is not None:
             received_registered = message.identity_registered
             if received_registered is None:
@@ -360,8 +370,11 @@ class Bridge:
             if not received_registered:
                 self.store.close_inbox(seq, "unregistered", IDENTITY_GUIDE, message.reply_ref)
                 return
-            if message.chat_type == "group":
+            if not control and message.chat_type == "group":
+                self.store.inbound_step(seq, "identity", "running")
                 await self.identity_cli(account).group_name(message.chat_id)  # 取不到群名也继续
+                if self.store.intake_cancelled(seq):
+                    return
                 if not admitted(account, message, self.store):
                     self.store.close_inbox(seq, "identity_denied")
                     return
@@ -369,28 +382,56 @@ class Bridge:
         if (message.chat_type == "group" and account.wecom_identity is not None
                 and (name := self.identity_cli(account).cached_group(message.chat_id))):
             self.store.remember_chat_name(message.chat, name)
-        command = TASK_COMMAND.fullmatch(message.text.strip())
         parent = None
         if command:
             verb, reference, rest = command.groups()
             if message.has_images and verb != "继续":
-                self.store.close_inbox(seq, "task_denied", "任务查询和取消命令请用纯文本发送。", message.reply_ref)
+                reply = "任务查询和取消命令请用纯文本发送。"
+                self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
+                                       failure=("command", "rejected", reply))
                 return
             target = reference or message.quoted_message_id
-            if target and (verb == "继续") == bool(rest or message.has_images):
-                parent = self.store.task_for(message, target, by_message=reference is None,
-                                             delegate=message.sender_id in account.task_delegates)
-                if parent and verb != "取消" and not self.task_scope_permitted(account, message, parent):
-                    parent = None
+            if not target or (verb == "继续") != bool(rest or message.has_images):
+                example = f"/{verb} 任务编号" + (" 新要求" if verb == "继续" else "")
+                reply = f"请单独发送：{example}（群聊先 @我）。"
+                self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
+                                       failure=("command", "rejected", reply))
+                return
+            lookup = {"by_message": reference is None, "delegate": message.sender_id in account.task_delegates}
+            parent = self.store.task_for(message, target, **lookup)
+            if parent is None and control:
+                intake = self.store.intake_for(message, target, **lookup)
+                if intake is not None:
+                    if verb == "取消":
+                        if self.store.cancel_intake(seq, message, intake):
+                            worker = self.preparing.get(intake["id"]) or self.active_intake.get(intake["seq"])
+                            if worker is not None:
+                                worker.cancel()
+                    else:
+                        if intake["processed"]:
+                            status = "已取消" if intake["reason"] == "cancelled" else "未通过受理"
+                        else:
+                            status = INTAKE_STAGE.get(intake["step"], "等待处理")
+                        delivery = DELIVERY.get(intake["delivery"])
+                        text = f"{intake['id']} {status}。" + (f"结果通知{delivery}。" if delivery else "")
+                        self.store.close_inbox(seq, "query", text, message.reply_ref)
+                    return
+            if parent and verb != "取消" and not self.task_scope_permitted(account, message, parent):
+                parent = None
             if parent is None:
-                self.store.close_inbox(seq, "task_denied", "找不到可操作的任务，或命令格式不正确。", message.reply_ref)
+                reply = "找不到可操作的任务。请核对编号，并在原会话由任务发起人或获授权的代管人发送。"
+                self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
+                                       failure=("command", "rejected", reply))
                 return
             if verb == "取消":
-                self.store.cancel(seq, message, parent)
+                if self.store.cancel(seq, message, parent):
+                    worker = self.preparing.get(parent["id"])
+                    if worker is not None:
+                        worker.cancel()
                 return
             if verb in {"任务", "结果"}:
                 delivery = DELIVERY.get(self.store.delivery_status(parent["id"]))
-                text = f"{parent['id']} {STATE[parent['state']]}。"
+                text = f"{parent['id']} {TASK_STATES[parent['state']]}。"
                 if delivery:
                     text += f"结果通知{delivery}。"
                 if parent["result"]:
@@ -402,6 +443,7 @@ class Bridge:
             parent = self.store.task_for(message, message.quoted_message_id, by_message=True)
             if parent and not self.task_scope_permitted(account, message, parent):
                 parent = None
+        self.store.reserve_task(seq, message)
         previous = parent["request_text"] if parent else None
         images = None
         if message.has_images:
@@ -423,6 +465,8 @@ class Bridge:
                 self.store.close_inbox(seq, "image_error", reply, message.reply_ref,
                                        failure=("image", status, str(error)))
                 return
+            if self.store.intake_cancelled(seq):
+                return
             headers = (IMAGE_DATA_URL.fullmatch(image.partition(",")[0]) for image in images)
             formats = ", ".join(header[1] if header else "未知格式" for header in headers)
             self.store.inbound_step(seq, "image", "success", formats)
@@ -436,6 +480,8 @@ class Bridge:
             review = await self.reviewer.review(message, previous, inbox_seq=seq, images=images)
         else:
             review = await self.reviewer.review(message, previous, inbox_seq=seq)
+        if self.store.intake_cancelled(seq):
+            return
         if review is None:
             failure = IMAGE_REVIEW_ERROR if images else "安全审核暂未完成，请稍后重试。"
             self.store.close_inbox(seq, "review_error", failure, message.reply_ref,
@@ -454,16 +500,26 @@ class Bridge:
         self.store.accept(seq, message, scope, self.config.opencode.default_model, parent["id"] if parent else None,
                           write_paths(account, scope), target_scope(account, scope), images=images)
 
-    async def inbound_loop(self, account):
+    async def inbound_loop(self, account, *, control: bool = False):
         while True:
-            for row in self.store.pending_inbox(account.id):
+            for row in self.store.pending_inbox(account.id, control=control):
+                seq = row["seq"]
                 try:
-                    await self.admit(account, row)
+                    if control:
+                        await self.admit(account, row)
+                    else:
+                        worker = self.active_intake[seq] = asyncio.create_task(self.admit(account, row))
+                        await worker
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling() or not self.store.intake_cancelled(seq):
+                        raise
                 except sqlite3.Error:
                     raise
                 except Exception as error:
-                    log.exception("入站处理异常 account=%s inbox_seq=%d", account.id, row["seq"])
-                    self.store.fail_inbound(row["seq"], type(error).__name__)
+                    log.exception("入站处理异常 account=%s inbox_seq=%d", account.id, seq)
+                    self.store.fail_inbound(seq, type(error).__name__)
+                finally:
+                    self.active_intake.pop(seq, None)
             await asyncio.sleep(0.25)
 
     def workspace(self, account_id: str, chat_key: str, task_id: str):
@@ -515,6 +571,12 @@ class Bridge:
 
     async def execute_task(self, account, task):
         task_id = task["id"]
+        state = self.store.state(task_id)
+        if state == "cancelling":
+            self.finish_preparation_cancel(task)
+            return
+        if state != "running" and not self.store.change(task_id, "queued", "running"):
+            return
         self.store.inbound_step(task["seq"], "dispatch", "running")
         session_id, prompt_id = task["session_id"], task["prompt_id"]
         message = InboundMessage(**json.loads(task["payload"]))
@@ -555,10 +617,12 @@ class Bridge:
             self.store.finish(task, "failed", f"{task_id} 当前执行模型不支持图片。",
                               dispatch_rejection="model_no_images")
             return
+        # 会话配置请求可能已经送达。让准备调用先收尾，再交给同会话的下一项任务。
+        self.preparing.pop(task_id, None)
         await self.opencode.prepare(session_id, directory, task["model"], permissions, chat["owner"])
         self.store.remember_workspace(session_id, directory)
         if self.store.state(task_id) == "cancelling":
-            self.store.finish(task, "cancelled", f"{task_id} 已取消。")
+            self.finish_preparation_cancel(task)
             return
         if (not dispatch_scope_current(account, message, task, decision, self.store)
                 or not self.history_permitted(account, message, task)):
@@ -571,11 +635,11 @@ class Bridge:
         text = bridge_context(task, message, context, sender=self.speaker(account, message), images=len(images))
         # 图片以完整 base64 data URI 随请求提交，由 OpenCode 保存为内联附件，不落盘。
         files = image_attachments(images) if images else None
-        self.store.mark_submitted(task_id)
-        if files:
-            await self.opencode.submit(session_id, prompt_id, text, files=files)
-        else:
-            await self.opencode.submit(session_id, prompt_id, text)
+        submitted = await self.opencode.submit(session_id, prompt_id, text, files=files,
+                                               before_send=lambda: self.store.mark_submitted(task_id))
+        if submitted is False:
+            self.finish_preparation_cancel(task)
+            return
         self.store.inbound_step(task["seq"], "dispatch", "success")
         self.submitted.add(task_id)
         await self.collect(account, task, recovering=False)
@@ -583,6 +647,9 @@ class Bridge:
     async def collect(self, account, task, *, recovering: bool):
         session, prompt = task["session_id"], task["prompt_id"]
         if recovering:
+            if task["state"] == "cancelling" and not task["submitted"]:
+                self.finish_preparation_cancel(task)
+                return
             chat = self.store.chat((task["account_id"], task["chat_type"], task["chat_id"]))
             await self.opencode.verify_owner(session, chat["owner"])
             self.submitted.add(task["id"])
@@ -594,23 +661,41 @@ class Bridge:
         allowed = self.task_scope_permitted(account, message, task)
         self.store.finish(task, "succeeded", f"{task['id']} 已完成。\n{answer}", result=answer, notify=allowed)
 
+    def finish_preparation_cancel(self, task):
+        self.store.finish(task, "cancelled", f"{task['id']} 已取消。", dispatch_rejection="cancelled")
+
     async def run_task(self, account, task, recovering: bool):
         task_id = task["id"]
         try:
             if recovering:
                 await self.collect(account, task, recovering=True)
             else:
+                self.preparing[task_id] = asyncio.current_task()
                 await self.execute_task(account, task)
+        except asyncio.CancelledError:
+            if task_id not in self.preparing or not self.store.cancelling_before_submit(task_id):
+                raise
+            self.finish_preparation_cancel(task)
         except OpenCodeUncertain as error:
+            if self.store.cancelling_before_submit(task_id):
+                self.finish_preparation_cancel(task)
+                return
             log.warning("task state unconfirmed task=%s error=%s", task_id, error)
             target = "cancelling" if self.store.state(task_id) == "cancelling" else "uncertain"
             self.store.finish(task, target, f"{task_id} 的执行状态待确认。请用 /任务 {task_id} 查询。",
                               detail=str(error), notify=False)
             self.recover_after[task_id] = time.monotonic() + 15
         except (OpenCodeError, OSError, ValueError) as error:
-            log.warning("task failed task=%s error=%s", task_id, error)
-            cancelled = self.store.state(task_id) == "cancelling"
+            if self.store.cancelling_before_submit(task_id):
+                self.finish_preparation_cancel(task)
+                return
+            cancelled = (isinstance(error, (OpenCodeInterrupted, OpenCodePromptMissing))
+                         and self.store.state(task_id) == "cancelling")
             text = "已取消。" if cancelled else "执行失败。"
+            if cancelled:
+                log.info("task cancelled task=%s detail=%s", task_id, error)
+            else:
+                log.warning("task failed task=%s error=%s", task_id, error)
             self.store.finish(task, "cancelled" if cancelled else "failed", f"{task_id} {text}", detail=str(error),
                                notify=admitted(account, InboundMessage(**json.loads(task["payload"])), self.store))
         except sqlite3.Error:
@@ -620,6 +705,7 @@ class Bridge:
             self.store.finish(task, "failed", f"{task_id} 执行失败。", detail=type(error).__name__,
                               notify=admitted(account, InboundMessage(**json.loads(task["payload"])), self.store))
         finally:
+            self.preparing.pop(task_id, None)
             if self.store.state(task_id) not in {"uncertain", "cancelling"}:
                 self.recover_after.pop(task_id, None)
             self.submitted.discard(task_id)
@@ -699,9 +785,10 @@ class Bridge:
         try:
             await channel.send(row["chat_type"], row["chat_id"], short_reply(row["text"], row["task_id"]), reply_ref)
         except NotSent as error:
-            self.store.delivery(seq, "pending", delay=min(30, 2 ** min(row["attempts"], 5)),
-                                drop_reply_ref=reply_ref is not None)
-            log.info("delivery deferred account=%s outbox=%d error=%s", account.id, seq, type(error).__name__)
+            status = self.store.delivery(seq, "pending", delay=min(30, 2 ** min(row["attempts"], 5)),
+                                         drop_reply_ref=reply_ref is not None)
+            if status == "pending":
+                log.info("delivery deferred account=%s outbox=%d error=%s", account.id, seq, type(error).__name__)
         except DeliveryRejected as error:
             errcode = getattr(error, "errcode", None)
             self.store.delivery(seq, "failed", detail=f"企微接口返回 errcode={errcode}" if type(errcode) is int
@@ -727,6 +814,7 @@ class Bridge:
                 if account.wecom_identity is not None:
                     loops.append(workers.create_task(self.refresh_session_names(account)))
                 loops.extend((workers.create_task(channel.run()), workers.create_task(self.inbound_loop(account)),
+                              workers.create_task(self.inbound_loop(account, control=True)),
                               workers.create_task(self.delivery_loop(account, channel))))
             await stopping.wait()
             for loop in loops:

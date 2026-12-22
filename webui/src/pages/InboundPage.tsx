@@ -15,6 +15,8 @@ const TYPES: Record<InboundType, string> = { conversation: '会话', binding: '�
 const STATUSES: Record<InboundStatus, { label: string; color: string }> = {
   completed: { label: '完成', color: 'green' },
   running: { label: '处理中', color: 'purple' },
+  cancelling: { label: '正在取消', color: 'processing' },
+  cancelled: { label: '已取消', color: 'blue' },
   rejected: { label: '拒绝', color: 'gold' },
   error: { label: '错误', color: 'red' },
 };
@@ -22,12 +24,14 @@ const STEP_STATUS: Record<InboundStepStatus, { label: string; color: string }> =
   wait: { label: '未执行', color: '#a3a3a3' },
   success: { label: '执行成功', color: '#389e0d' },
   running: { label: '正在执行', color: '#722ed1' },
+  cancelling: { label: '正在取消', color: '#08979c' },
+  cancelled: { label: '已取消', color: '#1677ff' },
   rejected: { label: '拒绝', color: '#d48806' },
   error: { label: '错误', color: '#d92d20' },
 };
 const STEP_TITLE: Record<string, string> = {
   identity: '绑定检测', command: '任务命令', image: '图片处理', review: '安全预检',
-  dispatch: '任务下发', harness: 'Harness 执行', reply: '回送企微',
+  dispatch: '任务下发', harness: 'Harness 执行', reply: '回送企微', cancel: '取消',
   format: '格式检测', cli: 'wecom-cli 调用', verify: '结果核验', bind: '用户绑定', unknown: '未知',
 };
 const FLOW: Record<InboundType, string[]> = {
@@ -41,7 +45,8 @@ type StepSelection = { row: InboundRow; step: InboundStep };
 function InboxSteps({ row, onDetail }: { row: InboundRow; onDetail: (detail: StepSelection) => void }) {
   const keys = row.steps.some((step) => step.key === 'command')
     ? ['identity', 'command', ...FLOW.conversation.slice(1)]
-    : FLOW[row.type];
+    : [...FLOW[row.type]];
+  if (row.steps.some((step) => step.key === 'cancel')) keys.push('cancel');
   const steps = keys.map((key) => row.steps.find((step) => step.key === key) ?? { key, status: 'wait', detail: null } as const);
   return (
     <Steps
@@ -57,7 +62,7 @@ function InboxSteps({ row, onDetail }: { row: InboundRow; onDetail: (detail: Ste
         const dot = <span className="inbound-dot" style={{ backgroundColor: color }} />;
         return (
           <Tooltip title={step.detail && step.status === 'success' ? `${name}（${step.detail}）` : name}>
-            {step.status === 'error' || step.status === 'rejected' ? (
+            {step.status === 'error' || step.status === 'rejected' || step.status === 'cancelled' || step.status === 'cancelling' ? (
               <button type="button" className="inbound-step-button" aria-label={`${name}，查看详情`}
                 onClick={() => onDetail({ row, step })}>{dot}</button>
             ) : <span className="inbound-step-icon" role="img" aria-label={name}>{dot}</span>}
@@ -75,7 +80,7 @@ function StepDetail({ selected, open, close }: { selected?: StepSelection; open:
     <DetailDrawer open={open} onClose={close} title={step ? STEP_TITLE[step.key] : '节点详情'}>
       {row && step && (
         <Flex vertical gap={16}>
-          <Alert type={step.status === 'error' ? 'error' : 'warning'} showIcon
+          <Alert type={step.status === 'error' ? 'error' : step.status === 'rejected' ? 'warning' : 'info'} showIcon
             message={step.detail || STEP_STATUS[step.status].label} />
           <Descriptions size="small" column={1} items={[
             { key: 'seq', label: '入站序号', children: row.seq },
@@ -124,7 +129,7 @@ export function InboundPage() {
   const botOptions = channel ? filters.botOptions.filter((option) => option.channel === channel) : filters.botOptions;
   return (
     <>
-      <PageHeader title="消息入站记录" description="跟踪每条消息的处理和回执。点击黄点或红点查看原因。"
+      <PageHeader title="消息入站记录" description="跟踪每条消息的处理和回执。点击取消、拒绝或错误节点查看详情。"
         extra={<RefreshButton loading={state.loading} onClick={state.reload} />} />
       <Flex wrap gap="small" align="center" style={{ marginBottom: 12 }}>
         <Select aria-label="渠道" prefix="渠道" allowClear placeholder="全部" style={{ width: 150 }}

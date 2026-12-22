@@ -1,7 +1,7 @@
 """Project the inbound flow from the inbox, review logs, tasks and delivery acknowledgements."""
 
 INBOUND_TYPES = ("conversation", "binding", "unknown")
-INBOUND_STATUSES = ("completed", "running", "rejected", "error")
+INBOUND_STATUSES = ("completed", "running", "cancelling", "cancelled", "rejected", "error")
 
 CALLBACK_REJECTIONS = {
     "unsupported_type": "Bridge 不支持此企微消息类型。",
@@ -37,7 +37,7 @@ INBOUND_SELECT = """
            i.processed, i.reason,
            json_extract(i.payload, '$.message_type') AS message_type,
            json_extract(i.payload, '$.has_images') AS has_images,
-           t.id AS task_id, t.state AS task_state, t.submitted AS submitted, t.detail AS task_detail,
+           COALESCE(t.id,p.id) AS task_id, t.state AS task_state, t.submitted AS submitted, t.detail AS task_detail,
            d.status AS dispatch_status,
            r.id AS review_id, r.outcome AS review_outcome, r.reason_code AS review_reason,
            r.http_status, r.finish_reason,
@@ -49,7 +49,9 @@ INBOUND_SELECT = """
              ELSE 'conversation'
            END AS type,
            CASE
-             WHEN i.reason IN ('review_error','internal_error') OR t.state='uncertain'
+              WHEN t.state='cancelled' OR i.reason='cancelled' OR o.status='cancelled' THEN 'cancelled'
+              WHEN t.state='cancelling' OR o.status='stop_retry' THEN 'cancelling'
+              WHEN i.reason IN ('review_error','internal_error') OR t.state='uncertain'
                OR t.state='failed' AND (d.status IS NULL OR d.status!='rejected')
                OR o.status IN ('failed','unconfirmed') AND dd.detail IS NOT 'access_denied'
                OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.status='error')
@@ -57,16 +59,17 @@ INBOUND_SELECT = """
                   SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.step='image')
                OR i.reason IN ('identity_failed','identity_timeout','identity_unavailable','identity_cli_failed',
                                'identity_invalid_response','identity_unauthorized','identity_bot_mismatch') THEN 'error'
-             WHEN t.state='cancelled' OR dd.detail='access_denied'
+              WHEN dd.detail='access_denied'
                OR i.reason IN ('unsupported_type','group_image','invalid_callback','oversize_message','empty_message',
                                'access_denied','identity_denied','identity_invalid','identity_unverified',
                                'unregistered','task_denied','review_blocked','image_error')
                OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.status='rejected') THEN 'rejected'
-             WHEN i.processed=0 AND t.id IS NULL OR t.state IN ('queued','running','cancelling')
-               OR o.status IN ('pending','sending') THEN 'running'
+              WHEN i.processed=0 OR t.state IN ('queued','running')
+                OR o.status IN ('pending','sending') THEN 'running'
              ELSE 'completed'
            END AS status
-    FROM inbox i JOIN accounts a ON a.id=i.account_id
+     FROM inbox i JOIN accounts a ON a.id=i.account_id
+     LEFT JOIN task_intake p ON p.inbox_seq=i.seq
     LEFT JOIN tasks t ON t.seq=i.seq
     LEFT JOIN inbound_steps d ON d.inbox_seq=i.seq AND d.step='dispatch'
     LEFT JOIN review_calls r ON r.id=(SELECT id FROM review_calls WHERE inbox_seq=i.seq ORDER BY id DESC LIMIT 1)
@@ -92,9 +95,9 @@ class InboundFlow:
         status = {"allow": "success", "block": "rejected", "error": "error"}.get(row["review_outcome"])
         if status is None:
             status = {"review_error": "error", "review_blocked": "rejected"}.get(row["reason"])
-        if status is None and row["task_id"]:
+        if status is None and row["task_state"]:
             status = "success"
-        if status is not None and (row["processed"] or row["task_id"]):
+        if status is not None and (row["processed"] or row["task_state"]):
             self.infer("review", status, row["reason"] if status != "success" else None)
         if "review" in self.steps and row["review_id"] is not None:
             self.steps["review"].update(review_id=row["review_id"], reason_code=row["review_reason"],
@@ -107,25 +110,33 @@ class InboundFlow:
             return
         confirmed = row["dispatch_status"] == "success"
         if state in {"failed", "uncertain", "cancelled"}:
-            status = "rejected" if state == "cancelled" else "error"
-            if row["dispatch_status"] != "rejected":
+            status = "cancelled" if state == "cancelled" else "error"
+            if row["dispatch_status"] not in {"rejected", "cancelled"} and (
+                state != "cancelled" or row["dispatch_status"] or row["submitted"]
+            ):
                 step = "harness" if confirmed else "dispatch"
                 detail = "cancelled" if state == "cancelled" else (
                     row["task_detail"] or f"请在会话记录中查看任务 {row['task_id']} 的详情。")
                 self.set(step, status, detail)
         if state == "succeeded" or state in {"running", "cancelling"} and confirmed:
-            self.set("harness", "success" if state == "succeeded" else "running")
+            status = {"succeeded": "success", "running": "running", "cancelling": "cancelling"}[state]
+            self.set("harness", status, "正在等待 OpenCode 确认中断。" if state == "cancelling" else None)
         if state == "succeeded":
             self.set("dispatch", "success")
         elif state in {"running", "cancelling"} and row["submitted"]:
-            self.infer("dispatch", "running")
+            if state == "cancelling":
+                self.set("dispatch", "cancelling", "正在核对本轮是否已提交给 OpenCode。")
+            else:
+                self.infer("dispatch", "running")
+        elif state == "cancelling" and row["dispatch_status"] == "running":
+            self.set("dispatch", "cancelling", "正在结束派发准备。")
 
     def conversation(self):
         row = self.row
         reason = row["reason"]
         if reason in {"access_denied", "identity_denied", "unregistered"}:
             self.infer("identity", "rejected", "access_denied" if reason == "identity_denied" else reason)
-        elif row["processed"] or row["task_id"]:
+        elif row["task_state"] or (row["processed"] and reason != "cancelled"):
             self.infer("identity", "success")
         if reason == "task_denied":
             self.infer("command", "rejected", reason)
@@ -133,7 +144,7 @@ class InboundFlow:
             self.infer("command", "success")
         if reason == "image_error":
             self.infer("image", "error", reason)
-        elif row["has_images"] and (row["review_id"] or row["task_id"] or reason in {"review_error", "review_blocked"}):
+        elif row["has_images"] and (row["review_id"] or row["task_state"] or reason in {"review_error", "review_blocked"}):
             self.infer("image", "success")
         self.review()
         self.task()
@@ -156,10 +167,14 @@ class InboundFlow:
         status, detail = self.row["reply_status"], self.row["reply_detail"]
         if status in {"sending", "sent"}:
             self.set("reply", {"sending": "running", "sent": "success"}[status])
+        elif status == "stop_retry":
+            self.set("reply", "cancelling", "正在等待本次投递结果，已停止后续重试。")
         elif status == "pending" and self.row["reply_attempts"]:
             self.set("reply", "running", "上次未发出，等待重试。")
         elif detail == "access_denied":
             self.set("reply", "rejected", detail)
+        elif status == "cancelled":
+            self.set("reply", "cancelled", "待发送的通知已取消。")
         elif status == "failed":
             self.set("reply", "error", detail or "企微回复发送失败。")
         elif status == "unconfirmed":
@@ -176,6 +191,8 @@ class InboundFlow:
             else:
                 self.conversation()
             self.reply()
+            if row["status"] == "cancelled" and not any(step["status"] == "cancelled" for step in self.steps.values()):
+                self.set("cancel", "cancelled", "任务在开始下一步前已取消。")
         fields = ("seq", "received", "message_id", "channel", "account_id", "chat_type", "chat_id",
                   "message_type", "task_id", "type", "status")
         return {**{field: row[field] for field in fields}, "steps": list(self.steps.values())}

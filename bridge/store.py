@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from .domain import Account, InboundMessage, RoleBinding
+from .domain import TASK_STATES, Account, InboundMessage, RoleBinding
 from .identity import ImProfile
 from .policy import ResourceDecision
 
@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 CREATE TABLE IF NOT EXISTS inbox_images (
     inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq), sources TEXT, files TEXT
+);
+CREATE TABLE IF NOT EXISTS task_intake (
+    inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq), id TEXT NOT NULL UNIQUE, sender_id TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS inbound_steps (
     inbox_seq INTEGER NOT NULL REFERENCES inbox(seq), step TEXT NOT NULL,
@@ -122,7 +125,7 @@ class Store:
                 if tuple(stored) != (account.channel, account.bot_id):
                     raise ValueError(f"{account.id}: 更换机器人需使用新的 account_id")
             if recover:
-                self.db.execute("UPDATE outbox SET status='unconfirmed' WHERE status='sending'")
+                self.db.execute("UPDATE outbox SET status='unconfirmed' WHERE status IN ('sending','stop_retry')")
                 self.db.execute("UPDATE tasks SET state='queued' WHERE state='running' AND submitted=0")
                 self.db.execute("DELETE FROM inbound_steps WHERE step='dispatch' AND status='running' AND inbox_seq IN (SELECT seq FROM tasks WHERE state='queued')")
                 self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq IN (SELECT seq FROM inbox WHERE processed=0)")
@@ -160,7 +163,8 @@ class Store:
             WHERE account_id=? ORDER BY scope,external_id
         """, (account_id,)).fetchall()
 
-    def receive(self, message: InboundMessage, *, images: bool = True, rejection: str | None = None) -> bool:
+    def receive(self, message: InboundMessage, *, images: bool = True, rejection: str | None = None,
+                task: bool = False, control: bool = False) -> bool:
         payload = asdict(message)
         sources = payload.pop("image_sources")
         payload.pop("callback_rejection")
@@ -182,11 +186,14 @@ class Store:
                 INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received,processed,reason)
                 VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO NOTHING
             """, (message.account_id, message.message_id, message.chat_type, message.chat_id,
-                  json.dumps(payload, ensure_ascii=False), time.time(), int(rejection is not None), rejection))
+                   json.dumps(payload, ensure_ascii=False), time.time(), int(rejection is not None),
+                   rejection or ("task_control" if control else None)))
             # Unregistered senders only get the registration guide: keep their images out of the queue.
             if row.rowcount and not rejection and sources and images:
                 self.db.execute("INSERT INTO inbox_images(inbox_seq,sources) VALUES (?,?)",
                                 (row.lastrowid, json.dumps(sources)))
+            if row.rowcount and task:
+                self._reserve_task(row.lastrowid, message)
         return bool(row.rowcount)
 
     def _inbound_step(self, seq: int, step: str, status: str, detail: str | None = None):
@@ -237,9 +244,14 @@ class Store:
         row = self.db.execute("SELECT files FROM inbox_images WHERE inbox_seq=?", (seq,)).fetchone()
         return json.loads(row["files"]) if row and row["files"] else []
 
-    def pending_inbox(self, account_id: str):
-        return self.db.execute("SELECT * FROM inbox WHERE account_id=? AND processed=0 ORDER BY seq LIMIT 100",
-                               (account_id,)).fetchall()
+    def pending_inbox(self, account_id: str, *, control: bool | None = None):
+        return self.db.execute("""
+            SELECT * FROM inbox WHERE account_id=? AND processed=0
+              AND (? IS NULL OR (reason IS 'task_control')=?) ORDER BY seq LIMIT 100
+        """, (account_id, control, control)).fetchall()
+
+    def intake_cancelled(self, seq: int) -> bool:
+        return self.db.execute("SELECT reason IS 'cancelled' FROM inbox WHERE seq=?", (seq,)).fetchone()[0]
 
     def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict, *, payload: dict) -> int:
         with self.db:
@@ -269,12 +281,31 @@ class Store:
         self.db.execute("INSERT INTO outbox(inbox_seq,kind,task_id,text,reply_ref) VALUES (?,?,?,?,?)",
                         (seq, kind, task_id, text, reply_ref))
 
-    def close_inbox(self, seq: int, reason: str, response: str | None = None, reply_ref: str | None = None,
-                     task_id: str | None = None, *, failure: tuple[str, str, str] | None = None):
+    def _reserve_task(self, seq: int, message: InboundMessage) -> str:
+        task = self.db.execute("SELECT id FROM task_intake WHERE inbox_seq=?", (seq,)).fetchone()
+        if task is not None:
+            return task["id"]
+        task_id = "t-" + uuid4().hex[:16]
+        self.db.execute("INSERT INTO task_intake VALUES (?,?,?)", (seq, task_id, message.sender_id))
+        mention = "群聊先 @我，" if message.chat_type == "group" else ""
+        receipt = f"已收到 {task_id}。\n\n{mention}复制下面一条命令发送：\n\n/任务 {task_id}\n\n/取消 {task_id}"
+        self._outbox(seq, "accepted", receipt, message.reply_ref)
+        return task_id
+
+    def reserve_task(self, seq: int, message: InboundMessage) -> None:
         with self.db:
-            self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
+            self._reserve_task(seq, message)
+
+    def close_inbox(self, seq: int, reason: str, response: str | None = None, reply_ref: str | None = None,
+                    task_id: str | None = None, *, failure: tuple[str, str, str] | None = None):
+        with self.db:
+            row = self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=? AND processed=0", (reason, seq))
+            if not row.rowcount:
+                return
             self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (seq,))
             if response:
+                if self.db.execute("SELECT 1 FROM task_intake WHERE inbox_seq=?", (seq,)).fetchone():
+                    reply_ref = None  # 接收回执已占用此回调，后续处理结果主动推送。
                 self._outbox(seq, "reply", response, reply_ref, task_id)
             if failure:
                 self._inbound_step(seq, *failure)
@@ -282,8 +313,11 @@ class Store:
     def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
                write_paths: list[str], target_scope: dict, *, images: list[str] | None = None):
         chat_key = hashlib.sha256(json.dumps(message.chat, ensure_ascii=False).encode()).hexdigest()
-        task_id = "t-" + uuid4().hex[:16]
         with self.db:
+            row = self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=? AND processed=0", (seq,))
+            if not row.rowcount:
+                return None
+            task_id = self._reserve_task(seq, message)
             self.db.execute("""
                 INSERT INTO chats VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING
             """, (*message.chat, chat_key, "ses" + uuid4().hex, uuid4().hex))
@@ -294,14 +328,13 @@ class Store:
             """, (seq, task_id, *message.chat, message.sender_id, decision.model_dump_json(), model,
                   "msg_" + uuid4().hex, chat["session_id"], parent_id, message.text,
                   json.dumps(target_scope, ensure_ascii=False), json.dumps(write_paths)))
-            self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=?", (seq,))
             self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq=? AND step='dispatch' AND status='running'", (seq,))
             if images:
                 self.db.execute("""
                     INSERT INTO inbox_images(inbox_seq,files) VALUES (?,?)
                     ON CONFLICT(inbox_seq) DO UPDATE SET sources=NULL, files=excluded.files
                 """, (seq, json.dumps(images)))
-            self._outbox(seq, "accepted", f"已受理 {task_id}。查询：/任务 {task_id}", message.reply_ref, task_id)
+            self.db.execute("UPDATE outbox SET task_id=? WHERE inbox_seq=? AND kind='accepted'", (task_id, seq))
         return task_id
 
     def chat(self, key: tuple[str, str, str]):
@@ -337,6 +370,17 @@ class Store:
             WHERE t.account_id=? AND t.chat_type=? AND t.chat_id=? AND {field}=? AND (t.sender_id=? OR ?)
         """, (*message.chat, task_id, message.sender_id, delegate)).fetchone()
 
+    def intake_for(self, message: InboundMessage, task_id: str, *, delegate: bool = False, by_message: bool = False):
+        field = "i.message_id" if by_message else "p.id"
+        return self.db.execute(f"""
+            SELECT p.id,i.seq,i.processed,i.reason,s.step,o.status AS delivery
+            FROM task_intake p JOIN inbox i ON i.seq=p.inbox_seq
+            LEFT JOIN inbound_steps s ON s.inbox_seq=i.seq AND s.status='running'
+            LEFT JOIN outbox o ON o.inbox_seq=i.seq AND o.kind='reply'
+            WHERE i.account_id=? AND i.chat_type=? AND i.chat_id=? AND {field}=? AND (p.sender_id=? OR ?)
+              AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.seq=i.seq)
+        """, (*message.chat, task_id, message.sender_id, delegate)).fetchone()
+
     def runnable(self, account_id: str, task_id: str | None = None):
         return self.db.execute("""
             SELECT t.*,i.payload FROM tasks t JOIN inbox i USING(seq)
@@ -364,40 +408,94 @@ class Store:
             SELECT DISTINCT decision,target_scope FROM tasks WHERE session_id=? AND seq<? AND submitted=1
         """, (task["session_id"], task["seq"])).fetchall()
 
-    def mark_submitted(self, task_id: str):
+    def mark_submitted(self, task_id: str) -> bool:
         # Commit before the network call so crash recovery treats a lost receipt as a possible submit.
         with self.db:
-            self.db.execute("UPDATE tasks SET submitted=1 WHERE id=?", (task_id,))
+            row = self.db.execute("UPDATE tasks SET submitted=1 WHERE id=? AND state='running'", (task_id,))
+        return bool(row.rowcount)
 
     def state(self, task_id: str) -> str:
         return self.db.execute("SELECT state FROM tasks WHERE id=?", (task_id,)).fetchone()["state"]
+
+    def cancelling_before_submit(self, task_id: str) -> bool:
+        row = self.db.execute("SELECT state='cancelling' AND submitted=0 FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return bool(row[0])
 
     def change(self, task_id: str, before: str, after: str) -> bool:
         with self.db:
             result = self.db.execute("UPDATE tasks SET state=? WHERE id=? AND state=?", (after, task_id, before))
         return bool(result.rowcount)
 
-    def cancel(self, seq: int, message: InboundMessage, task):
+    def _cancel_delivery(self, seq: int, kind: str) -> str:
+        row = self.db.execute("""
+            UPDATE outbox SET status=CASE status WHEN 'pending' THEN 'cancelled' ELSE 'stop_retry' END
+            WHERE inbox_seq=? AND kind=? AND status IN ('pending','sending','stop_retry') RETURNING status
+        """, (seq, kind)).fetchone()
+        if row is None:
+            return ""
+        if row["status"] == "cancelled":
+            return "待发送的通知已取消。"
+        return "通知正在发送，已停止后续重试。"
+
+    def cancel_intake(self, seq: int, message: InboundMessage, task) -> bool:
         with self.db:
-            state = self.state(task["id"])
-            if state == "queued":
-                self.db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (task["id"],))
+            stopped = self.db.execute("""
+                UPDATE inbox SET processed=1, reason='cancelled'
+                WHERE seq=? AND processed=0 AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.seq=inbox.seq)
+            """, (task["seq"],)).rowcount == 1
+            if stopped:
+                current = self.db.execute("""
+                    SELECT s.step FROM inbox i LEFT JOIN inbound_steps s
+                      ON s.inbox_seq=i.seq AND s.status='running' WHERE i.seq=?
+                """, (task["seq"],)).fetchone()
                 self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
+                if current["step"]:
+                    self._inbound_step(task["seq"], current["step"], "cancelled", "cancelled")
+                self._cancel_delivery(task["seq"], "accepted")
                 response = f"{task['id']} 已取消。"
-            elif state in {"running", "uncertain", "cancelling"}:
-                self.db.execute("UPDATE tasks SET state='cancelling' WHERE id=?", (task["id"],))
-                response = f"已请求取消 {task['id']}。请用 /任务 {task['id']} 核对结果。"
             else:
-                response = f"{task['id']} 当前状态为 {state}。"
+                accepted = self.db.execute("SELECT * FROM tasks WHERE seq=?", (task["seq"],)).fetchone()
+                if accepted is not None:
+                    return self._cancel_task(seq, message, accepted)
+                reason = self.db.execute("SELECT reason FROM inbox WHERE seq=?", (task["seq"],)).fetchone()["reason"]
+                if reason == "cancelled":
+                    response = f"{task['id']} 已取消。"
+                else:
+                    delivery = self._cancel_delivery(task["seq"], "reply")
+                    response = f"{task['id']} 已结束。" + (delivery or "没有待发送的通知。")
             self.db.execute("UPDATE inbox SET processed=1, reason='cancel' WHERE seq=?", (seq,))
             self._outbox(seq, "reply", response, message.reply_ref)
+        return stopped
+
+    def cancel(self, seq: int, message: InboundMessage, task) -> bool:
+        with self.db:
+            return self._cancel_task(seq, message, task)
+
+    def _cancel_task(self, seq: int, message: InboundMessage, task) -> bool:
+        state, submitted = self.db.execute("SELECT state,submitted FROM tasks WHERE id=?", (task["id"],)).fetchone()
+        if state == "queued":
+            self.db.execute("UPDATE tasks SET state='cancelled' WHERE id=?", (task["id"],))
+            self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
+            self._cancel_delivery(task["seq"], "accepted")
+            response = f"{task['id']} 已取消。"
+        elif state in {"running", "uncertain"}:
+            self.db.execute("UPDATE tasks SET state='cancelling' WHERE id=?", (task["id"],))
+            response = f"已请求取消 {task['id']}，正在等待执行停止。\n\n/任务 {task['id']}"
+        else:
+            response = f"{task['id']} {TASK_STATES[state]}。"
+            if state != "cancelling":
+                response += self._cancel_delivery(task["seq"], "final")
+        self.db.execute("UPDATE inbox SET processed=1, reason='cancel' WHERE seq=?", (seq,))
+        self._outbox(seq, "reply", response, message.reply_ref)
+        return state == "running" and not submitted
 
     def finish(self, task, state: str, status_text: str, *, result: str | None = None, detail: str | None = None,
                notify: bool = True, dispatch_rejection: str | None = None):
         with self.db:
             self.db.execute("UPDATE tasks SET state=?, result=?, detail=? WHERE id=?", (state, result, detail, task["id"]))
             if dispatch_rejection:
-                self._inbound_step(task["seq"], "dispatch", "rejected", dispatch_rejection)
+                status = "cancelled" if state == "cancelled" else "rejected"
+                self._inbound_step(task["seq"], "dispatch", status, dispatch_rejection)
             if state == "succeeded" and not notify:
                 self._inbound_step(task["seq"], "reply", "rejected", "access_denied")
             if state in {"succeeded", "failed", "cancelled"}:
@@ -413,21 +511,24 @@ class Store:
             JOIN inbox i ON i.seq=o.inbox_seq
             WHERE i.account_id=? AND o.status='pending' AND o.due<=?
               AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.inbox_seq=o.inbox_seq
-                AND p.seq<o.seq AND p.status IN ('pending','sending'))
+                 AND p.seq<o.seq AND p.status IN ('pending','sending','stop_retry'))
             ORDER BY o.seq LIMIT 1
         """, (account_id, time.time())).fetchone()
 
     def delivery(self, seq: int, status: str, *, delay: float = 0, drop_reply_ref: bool = False,
-                 detail: str | None = None):
+                 detail: str | None = None) -> str:
         with self.db:
-            self.db.execute("""
-                UPDATE outbox SET status=?, due=?, attempts=attempts+?,
+            row = self.db.execute("""
+                UPDATE outbox SET status=CASE WHEN status='stop_retry' AND ?='pending' THEN 'cancelled' ELSE ? END,
+                    due=?, attempts=attempts+?,
                     reply_ref=CASE WHEN ? THEN NULL ELSE reply_ref END WHERE seq=?
-            """, (status, time.time() + delay, int(status == "sending"), drop_reply_ref, seq))
+                RETURNING status
+            """, (status, status, time.time() + delay, int(status == "sending"), drop_reply_ref, seq)).fetchone()
             if detail:
                 self.db.execute("INSERT OR REPLACE INTO delivery_diagnostics VALUES (?,?)", (seq, detail))
             else:
                 self.db.execute("DELETE FROM delivery_diagnostics WHERE outbox_seq=?", (seq,))
+        return row["status"]
 
     def delivery_status(self, task_id: str) -> str | None:
         row = self.db.execute("SELECT status FROM outbox WHERE task_id=? AND kind='final'", (task_id,)).fetchone()

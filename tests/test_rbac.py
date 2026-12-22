@@ -47,13 +47,16 @@ class RecordingOpenCode:
         self.session_id = session_id
         self.permissions = permissions
 
-    async def submit(self, session_id, prompt_id, text, **kwargs):
+    async def submit(self, session_id, prompt_id, text, *, files, before_send):
+        if not before_send():
+            return False
         self.calls.append({
             "session_id": session_id,
             "text": text,
             "permissions": self.permissions,
-            "files": kwargs.get("files"),
+            "files": files,
         })
+        return True
 
     async def result(self, session_id, prompt_id, **kwargs):
         return "收到"

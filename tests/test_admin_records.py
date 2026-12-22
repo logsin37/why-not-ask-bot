@@ -280,6 +280,7 @@ def test_inbound_projects_pre_upgrade_failure_and_rejected_callback(seeded_store
     with store.db:
         store.db.execute("DROP TABLE inbound_steps")
         store.db.execute("DROP TABLE delivery_diagnostics")
+        store.db.execute("DROP TABLE task_intake")
 
     records = Records(path)
     first = records.inbound(1, 1)
@@ -294,6 +295,32 @@ def test_inbound_projects_pre_upgrade_failure_and_rejected_callback(seeded_store
     assert steps["image"]["status"] == "success" and steps["reply"]["status"] == "success"
     assert (steps["review"]["status"], steps["review"]["http_status"], steps["review"]["review_id"]) == ("error", 400, 1)
     assert "dispatch" not in steps and "harness" not in steps
+
+
+def test_inbound_filters_cancellation_at_intake_execution_and_delivery(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    add_chat(store, "alpha", "single", "chat", "ses-alpha")
+    add_message(store, 1, "alpha", 10, payload='{"has_images":true}')
+    store.db.execute("INSERT INTO task_intake VALUES (1,'intake-1','sender')")
+    store.close_inbox(1, "cancelled", failure=("review", "cancelled", "cancelled"))
+
+    for seq, state in ((2, "cancelling"), (3, "succeeded"), (4, "succeeded")):
+        add_task(store, seq, f"task-{seq}", account_id="alpha", chat_type="single", chat_id="chat",
+                 session_id="ses-alpha", received=10 + seq, state=state)
+        store.inbound_step(seq, "dispatch", "success")
+    add_delivery(store, 1, 3, "final", "task-3", "cancelled")
+    add_delivery(store, 2, 4, "final", "task-4", "stop_retry")
+    store.db.commit()
+
+    records = Records(path)
+    delivery, intake = records.inbound(1, 10, status="cancelled")["items"]
+    assert intake["task_id"] == "intake-1"
+    assert [(step["key"], step["status"]) for step in intake["steps"]] == [("review", "cancelled")]
+    steps = {step["key"]: step["status"] for step in delivery["steps"]}
+    assert delivery["seq"] == 3 and steps["harness"] == "success" and steps["reply"] == "cancelled"
+    assert [row["seq"] for row in records.inbound(1, 10, status="cancelling")["items"]] == [4, 2]
+    assert records.inbound(1, 10, status="rejected")["total"] == 0
 
 
 def test_overview_counts_seven_local_days_and_lists_review_errors(seeded_store):

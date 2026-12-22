@@ -357,6 +357,7 @@ class Records:
                 return _page([], 0, page, page_size)
             # The console can open an older state database before a worker has migrated it.
             logs = {
+                "task_intake": "NULL AS inbox_seq, NULL AS id",
                 "inbound_steps": "NULL AS inbox_seq, NULL AS step, NULL AS status, NULL AS detail",
                 "delivery_diagnostics": "NULL AS outbox_seq, NULL AS detail",
                 "review_calls": "NULL AS id, NULL AS inbox_seq, NULL AS outcome, NULL AS reason_code, "

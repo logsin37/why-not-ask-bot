@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -18,6 +19,14 @@ class OpenCodeError(Exception):
 
 class OpenCodeUncertain(OpenCodeError):
     """Do not dispatch the next task until the session has been reconciled."""
+
+
+class OpenCodeInterrupted(OpenCodeError):
+    """The completed turn reports an interruption or a cancelled job."""
+
+
+class OpenCodePromptMissing(OpenCodeError):
+    """The session is idle and its queued prompt is no longer present."""
 
 
 class _APIError(OpenCodeError):
@@ -357,7 +366,8 @@ class OpenCode:
                 raise OpenCodeUncertain(str(exc)) from exc
             raise
 
-    async def submit(self, session_id: str, message_id: str, text: str, *, files: list[dict] | None = None) -> None:
+    async def submit(self, session_id: str, message_id: str, text: str, *, files: list[dict] | None = None,
+                     before_send: Callable[[], bool] | None = None) -> bool:
         _id(session_id, "ses")
         _id(message_id, "msg_")
         prepared = self._prepared.get(session_id)
@@ -388,8 +398,12 @@ class OpenCode:
                         self._binding(session, session_id, self._bindings[session_id])
                         if session.get("model") != ref or session.get("permissions", []) != rules:
                             raise OpenCodeError("OpenCode 会话模型或权限已变更")
+                        if before_send is not None and not before_send():
+                            return False
                         item = _data(await self._request("post", path, request, client=client), dict)
                 else:
+                    if before_send is not None and not before_send():
+                        return False
                     item = _data(await self._request("post", path, request), dict)
                 payload = item.get("payload")
                 if (item.get("id") != message_id or item.get("sessionID") != session_id
@@ -403,6 +417,7 @@ class OpenCode:
                         or not part.get("data") for part in attached
                     ):
                         raise OpenCodeUncertain("OpenCode 未确认本轮图片附件")
+                return True
         except TimeoutError:
             raise OpenCodeUncertain("OpenCode 提交超时，消息可能已入库") from None
         except _APIError as exc:
@@ -470,6 +485,8 @@ class OpenCode:
         outcome = idle.get("outcome")
         if outcome not in ("succeeded", "failed", "interrupted"):
             raise OpenCodeUncertain("OpenCode 返回了未知的执行结果")
+        if outcome == "interrupted":
+            raise OpenCodeInterrupted("本轮 OpenCode 执行未成功 (interrupted)")
         if outcome != "succeeded" or idle.get("error"):
             raise OpenCodeError(f"本轮 OpenCode 执行未成功 ({outcome})")
         for message in history:
@@ -482,7 +499,7 @@ class OpenCode:
                                                metadata.get("source") == "subagent" and metadata.get("childID")):
                 if metadata.get("state") != "cancelled":
                     continue
-                raise OpenCodeError("本轮 OpenCode 后台任务已取消")
+                raise OpenCodeInterrupted("本轮 OpenCode 后台任务已取消")
             # OpenCode emits this control notice when moving work to the job registry.
             if str(message.get("text", "")).startswith("User requested that active blocking work be moved to the background.\n"):
                 continue
@@ -529,7 +546,7 @@ class OpenCode:
                         if head == previous_head and await self._quiet(session_id):
                             if message is None:
                                 if await self._message(session_id, message_id) is None:
-                                    raise OpenCodeError("本轮 OpenCode 用户消息未入库或已被取消／删除")
+                                    raise OpenCodePromptMissing("本轮 OpenCode 用户消息未入库或已被取消／删除")
                             elif head == await self._head(session_id):
                                 return self._answer(history)
                         previous_head = head

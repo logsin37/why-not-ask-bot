@@ -85,8 +85,8 @@ export interface SessionRow {
 }
 
 export type InboundType = 'conversation' | 'binding' | 'unknown';
-export type InboundStatus = 'completed' | 'running' | 'rejected' | 'error';
-export type InboundStepStatus = 'wait' | 'success' | 'running' | 'rejected' | 'error';
+export type InboundStatus = 'completed' | 'running' | 'cancelling' | 'cancelled' | 'rejected' | 'error';
+export type InboundStepStatus = 'wait' | 'success' | 'running' | 'cancelling' | 'cancelled' | 'rejected' | 'error';
 
 export interface InboundStep {
   key: string;

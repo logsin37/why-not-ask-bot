@@ -258,13 +258,16 @@ class RecordingOpenCode:
     async def prepare(self, session_id, directory, model, permissions, owner=None, **kwargs):
         return None
 
-    async def submit(self, session_id, prompt_id, text, **kwargs):
+    async def submit(self, session_id, prompt_id, text, *, files, before_send):
+        if not before_send():
+            return False
         self.calls.append({
             "session_id": session_id,
             "prompt_id": prompt_id,
             "text": text,
-            "files": kwargs.get("files"),
+            "files": files,
         })
+        return True
 
     async def result(self, session_id, prompt_id, **kwargs):
         return "已完成"

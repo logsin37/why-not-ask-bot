@@ -164,6 +164,10 @@ def read_secret(name: str) -> str:
     return value
 
 
+TASK_STATES = {"queued": "排队中", "running": "执行中", "cancelling": "正在取消", "uncertain": "执行状态待确认",
+               "succeeded": "已完成", "failed": "执行失败", "cancelled": "已取消"}
+
+
 @dataclass(frozen=True, slots=True)
 class InboundMessage:
     account_id: str
