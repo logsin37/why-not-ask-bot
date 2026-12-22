@@ -5,7 +5,7 @@
  */
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
-export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'sessions' | 'im-users' | 'settings' | 'not-found';
+export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'inbound' | 'sessions' | 'im-users' | 'settings' | 'not-found';
 
 export interface Route {
   name: RouteName;
@@ -18,6 +18,7 @@ const ROUTES: Record<string, RouteName> = {
   '/bots': 'bots',
   '/reviewers': 'reviewers',
   '/reviews': 'reviews',
+  '/inbound': 'inbound',
   '/sessions': 'sessions',
   '/im-users': 'im-users',
   '/settings': 'settings',
@@ -28,6 +29,7 @@ const TITLES: Record<RouteName, string> = {
   bots: '机器人管理',
   reviewers: '审核器管理',
   reviews: '审核记录',
+  inbound: '消息入站记录',
   sessions: '会话记录',
   'im-users': 'IM 用户',
   settings: '系统设置',
@@ -38,6 +40,7 @@ export const GROUP_OF: Record<string, string> = {
   '/bots': 'bot',
   '/reviewers': 'bot',
   '/reviews': 'bot',
+  '/inbound': 'bot',
   '/sessions': 'bot',
   '/im-users': 'bot',
 };

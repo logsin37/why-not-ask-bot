@@ -4,7 +4,7 @@ import pytest
 from aibot import WsCmd
 
 from bridge.domain import Account, NotSent
-from bridge.wecom import WeCom
+from bridge.wecom import WeCom, _Session
 
 
 class FakeClient:
@@ -77,10 +77,48 @@ def test_wecom_authenticates_before_accepting_group_command_and_sends_on_origin(
             assert client.sent[1][1]["chatid"] == "group-id"
             assert client.sent[1][1]["chat_type"] == 2
             assert client.sent[1][2] == WsCmd.SEND_MSG
+
+            unsupported = {**frame, "body": {**frame["body"], "msgid": "unsupported", "msgtype": "emotion"}}
+            client.handlers["message"](unsupported)
+            unknown = received[-1]
+            assert unknown.message_type == "emotion" and unknown.callback_rejection == "unsupported_type"
+            assert unknown.text == "" and unknown.reply_ref is None and unknown.image_sources is None
         finally:
             worker.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await worker
             assert client.disconnected.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_sdk_raw_callback_hook_observes_missing_msgtype_without_dumping_body(caplog):
+    async def scenario():
+        account = Account(id="demo", bot_id="expected-bot", secret="fake-secret", enabled=True,
+                          access={"roles": {"chat": {"resources": []}}, "default_role": "chat"})
+        received = []
+        channel = WeCom(account, "fake-secret", received.append)
+        client = channel._new_client()
+        session = _Session(client)
+        channel._session = session
+        channel._bind(session)
+        frame = {
+            "cmd": WsCmd.CALLBACK, "headers": {"req_id": "request-id"}, "body": {
+                "aibotid": "expected-bot", "msgid": "unknown-1", "chattype": "single",
+                "from": {"userid": "source-user"}, "opaque": "private-body-value",
+            },
+        }
+        client._ws_manager._handle_frame(frame)
+        assert not received
+        channel._on_authenticated(session)
+        client._ws_manager._handle_frame(frame)
+        unknown, = received
+        assert unknown.message_type == "unknown" and unknown.callback_rejection == "unsupported_type"
+        assert unknown.text == "" and "private-body-value" not in caplog.text
+
+        client._ws_manager._handle_frame({"cmd": WsCmd.EVENT_CALLBACK, "body": {
+            "msgtype": "event", "event": {"eventtype": "disconnected_event"},
+        }})
+        assert session.kind == "kicked"
 
     asyncio.run(scenario())

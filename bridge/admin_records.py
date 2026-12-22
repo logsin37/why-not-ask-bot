@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
+from .inbound_records import INBOUND_SELECT, InboundFlow
 from .service import session_workspace
 
 REVIEW_FIELDS = ("id", "started", "channel", "account_id", "model", "outcome",
@@ -198,6 +199,23 @@ class Records:
     def _session_row(row):
         return {field: row[field] for field in SESSION_FIELDS}
 
+    def _session_names(self, connection, items, accounts):
+        has_users = self._has_table(connection, "im_users")
+        has_names = self._has_table(connection, "chat_names")
+        configured = {account.id: account for account in accounts}
+        for item in items:
+            account_id, chat_type, chat_id = (item[key] for key in ("account_id", "chat_type", "chat_id"))
+            account = configured.get(account_id)
+            name = None
+            if chat_type == "single" and has_users:
+                name = connection.execute("SELECT name FROM im_users WHERE account_id=? AND sender_id=?",
+                                          (account_id, chat_id)).fetchone()
+            elif chat_type == "group" and has_names:
+                name = connection.execute("SELECT name FROM chat_names WHERE account_id=? AND chat_type=? AND chat_id=?",
+                                          (account_id, chat_type, chat_id)).fetchone()
+            fallback = (account.group_names if chat_type == "group" else account.user_names) if account else {}
+            item["chat_name"] = name["name"] if name else fallback.get(chat_id)
+
     @staticmethod
     def _im_user_row(row):
         item = {field: row[field] for field in IM_USER_FIELDS}
@@ -317,7 +335,7 @@ class Records:
             "recent_errors": [self._review_row(row) for row in recent],
         }
 
-    def sessions(self, page, page_size, *, channel=None, account_id=None, chat_type=None):
+    def sessions(self, page, page_size, *, channel=None, account_id=None, chat_type=None, accounts=()):
         page, page_size, offset = _bounds(page, page_size)
         with self._read() as connection:
             if connection is None:
@@ -328,7 +346,38 @@ class Records:
                 SESSION_SELECT + where + SESSION_GROUP + SESSION_ORDER + " LIMIT ? OFFSET ?",
                 (*args, page_size, offset),
             ).fetchall()
-        return _page([self._session_row(row) for row in rows], total, page, page_size)
+            items = [self._session_row(row) for row in rows]
+            self._session_names(connection, items, accounts)
+        return _page(items, total, page, page_size)
+
+    def inbound(self, page, page_size, *, channel=None, account_id=None, chat_type=None, type=None, status=None):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "inbox"):
+                return _page([], 0, page, page_size)
+            # The console can open an older state database before a worker has migrated it.
+            logs = {
+                "inbound_steps": "NULL AS inbox_seq, NULL AS step, NULL AS status, NULL AS detail",
+                "delivery_diagnostics": "NULL AS outbox_seq, NULL AS detail",
+                "review_calls": "NULL AS id, NULL AS inbox_seq, NULL AS outcome, NULL AS reason_code, "
+                                "NULL AS http_status, NULL AS finish_reason",
+            }
+            ctes = [f"{table} AS (SELECT {empty} WHERE 0)" for table, empty in logs.items()
+                    if not self._has_table(connection, table)]
+            ctes.append(f"inbound AS ({INBOUND_SELECT})")
+            prefix = "WITH " + ", ".join(ctes) + " "
+            applied = {key: value for key, value in (("channel", channel), ("account_id", account_id),
+                       ("chat_type", chat_type), ("type", type), ("status", status)) if value is not None}
+            where = " WHERE " + " AND ".join(f"{key}=?" for key in applied) if applied else ""
+            total = connection.execute(prefix + "SELECT COUNT(*) FROM inbound" + where, tuple(applied.values())).fetchone()[0]
+            rows = connection.execute(prefix + "SELECT * FROM inbound" + where +
+                                      " ORDER BY seq DESC LIMIT ? OFFSET ?", (*applied.values(), page_size, offset)).fetchall()
+            steps = {row["seq"]: {} for row in rows}
+            if steps and self._has_table(connection, "inbound_steps"):
+                placeholders = ",".join("?" for _ in steps)
+                for step in connection.execute(f"SELECT * FROM inbound_steps WHERE inbox_seq IN ({placeholders})", tuple(steps)):
+                    InboundFlow(None, steps[step["inbox_seq"]]).set(step["step"], step["status"], step["detail"])
+        return _page([InboundFlow(row, steps[row["seq"]]).project() for row in rows], total, page, page_size)
 
     def im_users(self, page, page_size, *, channel=None, account_id=None, q=None):
         page, page_size, offset = _bounds(page, page_size)
@@ -344,7 +393,7 @@ class Records:
             ).fetchall()
         return _page([self._im_user_row(row) for row in rows], total, page, page_size)
 
-    def session(self, session_id, page, page_size, *, data_root: Path | None = None):
+    def session(self, session_id, page, page_size, *, data_root: Path | None = None, accounts=()):
         page, page_size, offset = _bounds(page, page_size)
         with self._read() as connection:
             if connection is None:
@@ -355,6 +404,7 @@ class Records:
             if row is None:
                 return None
             detail = self._session_row(row)
+            self._session_names(connection, [detail], accounts)
             detail["workspace_path"] = None
             detail["workspace_path_source"] = None
             if self._has_table(connection, "session_workspaces"):

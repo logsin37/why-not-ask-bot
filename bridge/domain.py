@@ -181,6 +181,9 @@ class InboundMessage:
     is_plain_text_message: bool | None = field(default=None, compare=False)
     # Freeze the identity gate at receive time so a later userInit cannot release an earlier message.
     identity_registered: bool | None = field(default=None, compare=False)
+    message_type: str | None = field(default=None, compare=False)
+    callback_rejection: str | None = field(default=None, compare=False)
+    binding: bool = field(default=False, compare=False)
 
     @property
     def chat(self) -> tuple[str, str, str]:

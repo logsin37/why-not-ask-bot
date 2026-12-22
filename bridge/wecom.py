@@ -38,6 +38,7 @@ MAX_REMEMBERED = 4096
 POLL_SECONDS = 20.0
 CHAT_TYPE_CODE = {"single": 1, "group": 2}  # aibot_send_msg 的 body.chat_type
 ID = re.compile(r"^[^\x00-\x20\x7f]{1,256}$")
+MESSAGE_TYPE = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 MENTION = re.compile(r"^[@＠]\S+")  # 官方示例正文："@RobotA hello robot"
 AUTH_FAILED = re.compile(r"^Authentication failed: (.*) \(code: (-?\d+)\)$", re.S)
 ACK_ERROR = re.compile(r"^Reply ack error: errcode=(-?\d+), errmsg=(.*)$", re.S)
@@ -331,6 +332,20 @@ class WeCom:
                                ("message", lambda frame: self._on_frame(session, frame)),
                                ("event", lambda frame: self._on_event(session, frame))):
             session.client.on(event, guarded(handler))
+        # SDK 1.0.2 的 MessageHandler 会在 `msgtype` 缺失时丢掉回调，甚至把原帧写入 warn。
+        # 在 SDK 分发前接收普通消息；事件和其余帧仍交还 SDK。
+        manager = getattr(session.client, "_ws_manager", None)
+        dispatch = getattr(manager, "on_message", None)
+        if callable(dispatch):
+            message_callback = guarded(lambda frame: self._on_frame(session, frame))
+
+            def on_message(frame):
+                if isinstance(frame, dict) and frame.get("cmd") == WsCmd.CALLBACK:
+                    message_callback(frame)
+                else:
+                    dispatch(frame)
+
+            manager.on_message = on_message
 
     def _track(self, session: _Session) -> None:
         """在帧交给 socket 的位置做标记，用来区分未发出和已发出无回执。
@@ -457,12 +472,16 @@ class WeCom:
                 log.error("wecom 连接被新连接替换 account=%s：每个机器人同时只能保持一个长连接", self.account.id)
 
     def _on_frame(self, session: _Session, frame) -> None:
-        """把已认证连接上的文本、图片和图文回调同步交给 receive。"""
+        """把已认证、可归属到会话的用户消息交给 receive，包括只记录的类型。"""
         if not isinstance(frame, dict) or frame.get("cmd") != WsCmd.CALLBACK or not self._live(session):
             return
         body = frame.get("body")
-        if not isinstance(body, dict) or body.get("msgtype") not in ("text", "image", "mixed"):
+        if not isinstance(body, dict):
+            log.warning("wecom 收到缺少有效 body 的消息回调 account=%s", self.account.id)
             return
+        raw_type = _text(body.get("msgtype"))
+        msgtype = raw_type if MESSAGE_TYPE.fullmatch(raw_type) else "unknown"
+        log.info("wecom 收到消息回调 account=%s msgtype=%s", self.account.id, msgtype)
         if "compat_info" in body:
             log.info("wecom 忽略非普通用户消息 account=%s source=%s",
                      self.account.id, self._redact(_mapping(body["compat_info"]).get("source"))[:64])
@@ -487,16 +506,26 @@ class WeCom:
         message_id = _text(body.get("msgid"))
         reply_ref = _text(_mapping(frame.get("headers")).get("req_id"))
         if (not isinstance(chat_type, str) or chat_type not in CHAT_TYPE_CODE
-                or not all(ID.match(value) for value in (sender, message_id, reply_ref))):
+                or not all(ID.fullmatch(value) for value in (sender, message_id))):
             log.warning("wecom 忽略字段不完整的消息 account=%s chattype=%s", account, self._redact(chat_type)[:64])
             return None
-        if body["msgtype"] == "image" and chat_type != "single":
-            return None  # 普通用户的纯图片回调只支持私聊。
         # 主动推送到单聊只能用 userid，单聊会话标识固定取发送者；群聊用平台返回的 chatid。
         chat_id = _text(body.get("chatid")) if chat_type == "group" else sender
-        if not ID.match(chat_id):
+        if not ID.fullmatch(chat_id):
             log.warning("wecom 忽略缺少会话标识的消息 account=%s", account)
             return None
+        raw_type = _text(body.get("msgtype"))
+        msgtype = raw_type if MESSAGE_TYPE.fullmatch(raw_type) else "unknown"
+        rejection = None
+        if not ID.fullmatch(reply_ref):
+            rejection = "invalid_callback"
+        elif msgtype not in ("text", "image", "mixed"):
+            rejection = "unsupported_type"
+        elif msgtype == "image" and chat_type != "single":
+            rejection = "group_image"
+        if rejection:
+            return InboundMessage(account, message_id, chat_type, chat_id, sender, "",
+                                  message_type=msgtype, callback_rejection=rejection)
         content, sources = _message_content(body)
         try:
             size = len(content.encode("utf-8"))
@@ -505,19 +534,22 @@ class WeCom:
         if size > MAX_INBOUND_BYTES:
             log.info("wecom 忽略超长消息 account=%s bytes=%d", account, size)
             if sources is None:
-                return None
+                return InboundMessage(account, message_id, chat_type, chat_id, sender, "",
+                                      message_type=msgtype, callback_rejection="oversize_message")
             content, sources = "", []
         if chat_type == "group":
             content = self._strip_mention(content)
         if not content.strip() and sources is None:
             log.info("wecom 忽略空消息 account=%s", account)
-            return None
+            return InboundMessage(account, message_id, chat_type, chat_id, sender, "",
+                                  message_type=msgtype, callback_rejection="empty_message")
         _remember(session.req_ids, reply_ref, True)
         return InboundMessage(account_id=account, message_id=message_id, chat_type=chat_type, chat_id=chat_id,
                               sender_id=sender, text=content, reply_ref=reply_ref,
                               quote_text=_quote_text(body.get("quote")), has_images=sources is not None,
                               image_sources=sources,
-                              is_plain_text_message=body["msgtype"] == "text" and "quote" not in body)
+                              is_plain_text_message=msgtype == "text" and "quote" not in body,
+                              message_type=msgtype)
 
     def _strip_mention(self, text: str) -> str:
         """去掉群消息开头 @机器人 的展示前缀，其他位置的 @ 不动。

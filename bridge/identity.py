@@ -90,6 +90,7 @@ class WeComCLI:
         self.timeout, self.group_ttl = timeout, group_ttl
         self._groups: dict[str, str] = {}  # chat_id -> 群名，取自最近会话列表
         self._checked = 0.0  # 上次查询最近会话的时刻（monotonic），失败也计入，避免每条消息都重试
+        self._group_lock = asyncio.Lock()
 
     def environment(self) -> dict[str, str]:
         env = {name: value for name, value in os.environ.items()
@@ -148,11 +149,11 @@ class WeComCLI:
             raise IdentityError("cli_failed")
         return data
 
-    async def find_user(self, name: str, sender_id: str) -> ImProfile | None:
-        """按姓名检索通讯录（list 模式、不分页），返回回调 sender_id 对应的本人资料。"""
+    async def search_users(self, name: str) -> dict:
+        """按姓名检索已核验 Bot 的通讯录（list 模式，不分页）。"""
         await self.verified()
         body = json.dumps({"keywords": [name], "search_mode": "list"}, ensure_ascii=False)
-        return select_profile(await self._json("contact", "users", "search", "--json", body), sender_id)
+        return await self._json("contact", "users", "search", "--json", body)
 
     def cached_group(self, chat_id: str) -> str | None:
         return self._groups.get(chat_id)
@@ -163,9 +164,13 @@ class WeComCLI:
         每个 Bot 在 TTL 内沿用缓存；TTL 过后重新拉取列表并更新群名（含改名），
         列表里没有的群保留旧值。查询失败时保留旧缓存（可能为空），调用方继续处理。
         """
-        if time.monotonic() - self._checked < self.group_ttl:
+        async with self._group_lock:
+            if time.monotonic() - self._checked >= self.group_ttl:
+                self._checked = time.monotonic()
+                await self._refresh_groups()
             return self._groups.get(chat_id)
-        self._checked = time.monotonic()
+
+    async def _refresh_groups(self):
         try:
             await self.verified()
             sessions = (await self._json("message", "aibot", "sessions", "list")).get("sessions")
@@ -173,11 +178,10 @@ class WeComCLI:
                 raise IdentityError("invalid_response")
         except IdentityError as error:
             log.info("wecom 最近会话群名查询失败 reason=%s", error.reason)
-            return self._groups.get(chat_id)
+            return
         fresh = {}
         for item in sessions:
             if (isinstance(item, dict) and item.get("chat_type") == "group"
                     and isinstance(item.get("chat_id"), str) and (name := _clean(item.get("chat_name")))):
                 fresh[item["chat_id"]] = name
         self._groups.update(fresh)
-        return self._groups.get(chat_id)

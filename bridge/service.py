@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import time
 from dataclasses import replace
@@ -11,8 +12,8 @@ from pathlib import Path
 
 from .config import Config
 from .domain import DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
-from .identity import IdentityError, MAX_TEXT, WeComCLI
-from .media import ImageError, ImageSizeError, download_images
+from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
+from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
 from .scope import CONTEXT_FILE, context_path, modified_at, publish
@@ -26,9 +27,11 @@ DELIVERY = {"pending": "待发送", "sending": "发送中", "sent": "已发送",
 MAX_REPLY_BYTES = 20480  # WeCom Markdown messages, measured in UTF-8 bytes
 REPLY_WINDOW = 24 * 60 * 60  # WeCom ordinary-message callback reply window
 IMAGE_READ_ERROR = "这条消息的图片无法读取，请重新发送截图。"
+IMAGE_DOWNLOAD_TIMEOUT = "从企微下载图片超时，请稍后重新发送这条消息。"
 IMAGE_REVIEW_ERROR = "这条图片消息未完成安全审核，请稍后重试。"
 # 登记消息必须是整条单行纯文本【userInit:企微姓名】：姓名内不能再有【】、换行或控制字符，长度与 MAX_TEXT 一致。
 USER_INIT = re.compile(r"【userInit:([^【】\x00-\x1f\x7f]{1,%d})】" % MAX_TEXT)
+USER_INIT_PREFIX = "【userInit:"
 IDENTITY_GUIDE = "请先@机器人发送【userInit:你的企微姓名】完成企微身份登记（姓名须与企微通讯录一致，示例中的括号需要带上），再重新发送要处理的内容。"
 IDENTITY_INVALID = "请@机器人整条发送【userInit:你的企微姓名】，姓名不能为空。"
 IDENTITY_UNVERIFIED = "未能核实你的企微身份：请@机器人，使用企微通讯录中的姓名重新发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。"
@@ -40,6 +43,19 @@ IDENTITY_FAILURE = {
     "unauthorized": "本机器人的企微身份查询尚未授权，请联系本机器人Owner处理后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
     "bot_mismatch": "本机器人的企微身份查询与配置的机器人不一致，请联系本机器人Owner处理后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
 }
+
+
+def binding_name(message: InboundMessage, registered: bool) -> str | None:
+    """None 表示普通消息，空字符串表示应拒绝的绑定格式。"""
+    text = message.text.strip()
+    if not text.startswith(USER_INIT_PREFIX):
+        return None
+    plain = (message.is_plain_text_message is not False and not message.has_images
+             and not message.quote_text and not message.quoted_message_id)
+    init = USER_INIT.fullmatch(text) if plain else None
+    if init is not None:
+        return init.group(1).strip()
+    return None if registered else ""
 
 
 def short_reply(text: str, task_id: str | None = None) -> str:
@@ -261,42 +277,59 @@ class Bridge:
 
     def receive(self, message: InboundMessage):
         account = self.accounts.get(message.account_id)
+        if account is None:
+            return False
+        if message.callback_rejection:
+            self.store.receive(message, rejection=message.callback_rejection)
+            return False
         if not admitted(account, message, self.store):
+            self.store.receive(message, rejection="access_denied")
             return False
         registered = self.registered(account, message)
         if account.wecom_identity is not None:
             # Freeze the gate result: a later userInit cannot release an earlier message.
-            message = replace(message, identity_registered=registered)
+            message = replace(message, identity_registered=registered, binding=binding_name(message, registered) is not None)
         # 未登记者的普通消息只回登记引导，图片不进入附件队列。
         return self.store.receive(message, images=registered)
 
     async def register_identity(self, account, message: InboundMessage, seq: int, name: str) -> None:
         """处理整条【userInit:企微姓名】：先核对授权 Bot，再检索并只认回调身份的唯一候选。"""
-        if not name:
-            self.store.close_inbox(seq, "identity_invalid", IDENTITY_INVALID, message.reply_ref)
-            return
         known = self.store.im_user(account.id, message.sender_id) is not None
+        self.store.inbound_step(seq, "cli", "running")
         try:
-            profile = await self.identity_cli(account).find_user(name, message.sender_id)
+            candidates = await self.identity_cli(account).search_users(name)
         except IdentityError as error:
             log.info("wecom 身份查询未完成 account=%s inbox_seq=%d reason=%s", account.id, seq, error.reason)
             kept = "已保留此前的身份登记。" if known else ""
             self.store.close_inbox(seq, f"identity_{error.reason}",
-                                   kept + IDENTITY_FAILURE.get(error.reason, IDENTITY_FAILURE["cli_failed"]),
-                                   message.reply_ref)
+                                    kept + IDENTITY_FAILURE.get(error.reason, IDENTITY_FAILURE["cli_failed"]),
+                                    message.reply_ref, failure=("cli", "error", error.reason))
             return
         except Exception as error:  # CLI 入口的意外失败只回执，不拖垮入站循环。
             log.warning("wecom 身份查询异常 account=%s inbox_seq=%d error=%s", account.id, seq, type(error).__name__)
-            self.store.close_inbox(seq, "identity_failed", IDENTITY_FAILURE["cli_failed"], message.reply_ref)
+            self.store.close_inbox(seq, "identity_failed", IDENTITY_FAILURE["cli_failed"], message.reply_ref,
+                                   failure=("cli", "error", type(error).__name__))
+            return
+        self.store.inbound_step(seq, "cli", "success")
+        self.store.inbound_step(seq, "verify", "running")
+        try:
+            profile = select_profile(candidates, message.sender_id)
+        except IdentityError as error:
+            self.store.close_inbox(seq, f"identity_{error.reason}", IDENTITY_FAILURE["invalid_response"], message.reply_ref,
+                                   failure=("verify", "error", error.reason))
             return
         if profile is None:
-            self.store.close_inbox(seq, "identity_unverified", IDENTITY_UNVERIFIED, message.reply_ref)
+            self.store.close_inbox(seq, "identity_unverified", IDENTITY_UNVERIFIED, message.reply_ref,
+                                   failure=("verify", "rejected", "identity_unverified"))
             return
         if not admitted(account, message, self.store):  # CLI 查询期间角色可能已变更
-            self.store.close_inbox(seq, "identity_denied")
+            self.store.inbound_step(seq, "verify", "success")
+            self.store.close_inbox(seq, "identity_denied", failure=("bind", "rejected", "access_denied"))
             return
+        self.store.inbound_step(seq, "verify", "success")
         # 登记只证明身份；此前被引导的消息不回放，由用户重新发送。
         text = f"已核实企微身份：{profile.name}。请重新发送刚才的消息。"
+        self.store.inbound_step(seq, "bind", "running")
         self.store.register_im_user(seq, message, profile, text, "identity_registered", reply_ref=message.reply_ref)
         log.info("wecom 身份已登记 account=%s inbox_seq=%d", account.id, seq)
 
@@ -304,18 +337,25 @@ class Bridge:
         message = InboundMessage(**json.loads(row["payload"]))
         seq = row["seq"]
         if not admitted(account, message, self.store):
-            self.store.close_inbox(seq, "identity_denied")
+            failure = ("format", "rejected", "access_denied") if message.binding else None
+            self.store.close_inbox(seq, "identity_denied", failure=failure)
             return
+        await self.admit_message(account, message, seq)
+
+    async def admit_message(self, account, message: InboundMessage, seq: int):
         if account.wecom_identity is not None:
-            known = self.store.im_user(account.id, message.sender_id) is not None
             received_registered = message.identity_registered
             if received_registered is None:
-                received_registered = known
-            plain = (message.is_plain_text_message is not False and not message.has_images
-                     and not message.quote_text and not message.quoted_message_id)
-            init = USER_INIT.fullmatch(message.text.strip()) if plain else None
-            if init is not None:
-                await self.register_identity(account, message, seq, init.group(1).strip())
+                received_registered = self.registered(account, message)
+            name = binding_name(message, received_registered)
+            if name is not None:
+                if not name:
+                    reply = IDENTITY_INVALID if received_registered else IDENTITY_GUIDE
+                    self.store.close_inbox(seq, "identity_invalid", reply, message.reply_ref,
+                                           failure=("format", "rejected", "identity_invalid"))
+                    return
+                self.store.inbound_step(seq, "format", "success")
+                await self.register_identity(account, message, seq, name)
                 return
             if not received_registered:
                 self.store.close_inbox(seq, "unregistered", IDENTITY_GUIDE, message.reply_ref)
@@ -325,6 +365,10 @@ class Bridge:
                 if not admitted(account, message, self.store):
                     self.store.close_inbox(seq, "identity_denied")
                     return
+        self.store.inbound_step(seq, "identity", "success")
+        if (message.chat_type == "group" and account.wecom_identity is not None
+                and (name := self.identity_cli(account).cached_group(message.chat_id))):
+            self.store.remember_chat_name(message.chat, name)
         command = TASK_COMMAND.fullmatch(message.text.strip())
         parent = None
         if command:
@@ -361,34 +405,51 @@ class Bridge:
         previous = parent["request_text"] if parent else None
         images = None
         if message.has_images:
-            sources = self.store.image_sources(seq)
+            self.store.inbound_step(seq, "image", "running")
             try:
+                sources = self.store.image_sources(seq)
                 if not sources:
-                    raise ImageError("图片回调缺少有效附件")
+                    self.store.close_inbox(seq, "image_error", IMAGE_READ_ERROR, message.reply_ref,
+                                           failure=("image", "rejected", "图片回调缺少有效附件。"))
+                    return
                 images = await download_images(sources)
             except ImageError as error:
                 log.info("wecom 图片读取失败 account=%s inbox_seq=%d error=%s", account.id, seq, error)
-                reply = str(error) if isinstance(error, ImageSizeError) else IMAGE_READ_ERROR
-                self.store.close_inbox(seq, "image_error", reply, message.reply_ref)
+                reply, status = IMAGE_READ_ERROR, "error"
+                if isinstance(error, ImageSizeError):
+                    reply, status = str(error), "rejected"
+                elif isinstance(error, ImageDownloadTimeout):
+                    reply = IMAGE_DOWNLOAD_TIMEOUT
+                self.store.close_inbox(seq, "image_error", reply, message.reply_ref,
+                                       failure=("image", status, str(error)))
                 return
+            headers = (IMAGE_DATA_URL.fullmatch(image.partition(",")[0]) for image in images)
+            formats = ", ".join(header[1] if header else "未知格式" for header in headers)
+            self.store.inbound_step(seq, "image", "success", formats)
             if not admitted(account, message, self.store):
-                self.store.close_inbox(seq, "identity_denied")
+                self.store.close_inbox(seq, "identity_denied", failure=("identity", "rejected", "access_denied"))
                 return
             if not message.text.strip():
                 message = replace(message, text="请说明图片里可见的内容；如果是报错截图，请解释报错。")
+        self.store.inbound_step(seq, "review", "running")
+        if images:
             review = await self.reviewer.review(message, previous, inbox_seq=seq, images=images)
         else:
             review = await self.reviewer.review(message, previous, inbox_seq=seq)
         if review is None:
             failure = IMAGE_REVIEW_ERROR if images else "安全审核暂未完成，请稍后重试。"
-            self.store.close_inbox(seq, "review_error", failure, message.reply_ref)
+            self.store.close_inbox(seq, "review_error", failure, message.reply_ref,
+                                   failure=("review", "error", "review_error"))
             return
         if review.verdict == "block":
-            self.store.close_inbox(seq, "review_blocked", "您的请求未通过安全校验，拒绝执行。", message.reply_ref)
+            self.store.close_inbox(seq, "review_blocked", "您的请求未通过安全校验，拒绝执行。", message.reply_ref,
+                                   failure=("review", "rejected", "review_blocked"))
             return
+        self.store.inbound_step(seq, "review", "success")
+        self.store.inbound_step(seq, "dispatch", "running")
         scope = execution_scope(account, message, self.store)
         if scope is None:
-            self.store.close_inbox(seq, "identity_denied")
+            self.store.close_inbox(seq, "identity_denied", failure=("dispatch", "rejected", "access_denied"))
             return
         self.store.accept(seq, message, scope, self.config.opencode.default_model, parent["id"] if parent else None,
                           write_paths(account, scope), target_scope(account, scope), images=images)
@@ -396,7 +457,13 @@ class Bridge:
     async def inbound_loop(self, account):
         while True:
             for row in self.store.pending_inbox(account.id):
-                await self.admit(account, row)
+                try:
+                    await self.admit(account, row)
+                except sqlite3.Error:
+                    raise
+                except Exception as error:
+                    log.exception("入站处理异常 account=%s inbox_seq=%d", account.id, row["seq"])
+                    self.store.fail_inbound(row["seq"], type(error).__name__)
             await asyncio.sleep(0.25)
 
     def workspace(self, account_id: str, chat_key: str, task_id: str):
@@ -434,26 +501,36 @@ class Bridge:
         return sender
 
     def group_name(self, account, message: InboundMessage) -> str | None:
-        """群聊显示名，只进会话上下文；私聊没有群名。"""
+        """群聊用 CLI 精确匹配过的群名，重启或查询失败时沿用最近一次记录。"""
         if message.chat_type != "group":
             return None
         cached = self.identity_cli(account).cached_group(message.chat_id) if account.wecom_identity is not None else None
-        return cached or account.group_names.get(message.chat_id)
+        return cached or self.store.chat_name(message.chat) or account.group_names.get(message.chat_id)
+
+    async def refresh_session_names(self, account):
+        cli = self.identity_cli(account)
+        for chat_id in self.store.group_chats(account.id):
+            if name := await cli.group_name(chat_id):
+                self.store.remember_chat_name((account.id, "group", chat_id), name)
 
     async def execute_task(self, account, task):
         task_id = task["id"]
+        self.store.inbound_step(task["seq"], "dispatch", "running")
         session_id, prompt_id = task["session_id"], task["prompt_id"]
         message = InboundMessage(**json.loads(task["payload"]))
         decision = stored_decision(task)
         if decision is None or not dispatch_scope_current(account, message, task, decision, self.store):
-            self.store.finish(task, "failed", f"{task_id} 的授权已变更。", notify=admitted(account, message, self.store))
+            self.store.finish(task, "failed", f"{task_id} 的授权已变更。", notify=admitted(account, message, self.store),
+                              dispatch_rejection="access_denied")
             return
         if not self.history_permitted(account, message, task):
-            self.store.finish(task, "failed", f"{task_id} 无法续用当前会话，历史委托含有当前权限未覆盖的目标。")
+            self.store.finish(task, "failed", f"{task_id} 无法续用当前会话，历史委托含有当前权限未覆盖的目标。",
+                              dispatch_rejection="history_scope_denied")
             return
         if account.wecom_identity is not None and self.store.im_user(account.id, message.sender_id) is None:
             # 执行入口再查一次登记；已提交任务的恢复不经这里，维持原行为。
-            self.store.finish(task, "failed", f"{task_id} 未完成企微身份登记。{IDENTITY_GUIDE}")
+            self.store.finish(task, "failed", f"{task_id} 未完成企微身份登记。{IDENTITY_GUIDE}",
+                              dispatch_rejection="unregistered")
             return
         chat = self.store.chat(message.chat)
         directory, artifacts, temporary = self.workspace(account.id, chat["chat_key"], task_id)
@@ -472,10 +549,11 @@ class Bridge:
                                        context_file=context_path(directory), reply_style_file=Path(style_path) if style_path else None)
         images = self.store.image_files(task["seq"]) if message.has_images else []
         if message.has_images and not images:
-            self.store.finish(task, "failed", f"{task_id} {IMAGE_READ_ERROR}")
+            self.store.finish(task, "failed", f"{task_id} {IMAGE_READ_ERROR}", detail=IMAGE_READ_ERROR)
             return
         if images and not await self.opencode.supports_images(task["model"]):
-            self.store.finish(task, "failed", f"{task_id} 当前执行模型不支持图片。")
+            self.store.finish(task, "failed", f"{task_id} 当前执行模型不支持图片。",
+                              dispatch_rejection="model_no_images")
             return
         await self.opencode.prepare(session_id, directory, task["model"], permissions, chat["owner"])
         self.store.remember_workspace(session_id, directory)
@@ -484,7 +562,7 @@ class Bridge:
             return
         if (not dispatch_scope_current(account, message, task, decision, self.store)
                 or not self.history_permitted(account, message, task)):
-            self.store.finish(task, "failed", f"{task_id} 的授权已变更。")
+            self.store.finish(task, "failed", f"{task_id} 的授权已变更。", dispatch_rejection="access_denied")
             return
         # 会话已空闲、范围刚复核通过：此刻发布上下文，提交前核对它与本轮获准范围一致。
         context = publish(directory, session_context(
@@ -498,6 +576,7 @@ class Bridge:
             await self.opencode.submit(session_id, prompt_id, text, files=files)
         else:
             await self.opencode.submit(session_id, prompt_id, text)
+        self.store.inbound_step(task["seq"], "dispatch", "success")
         self.submitted.add(task_id)
         await self.collect(account, task, recovering=False)
 
@@ -508,6 +587,7 @@ class Bridge:
             await self.opencode.verify_owner(session, chat["owner"])
             self.submitted.add(task["id"])
             answer = await self.opencode.recover(session, prompt)
+            self.store.inbound_step(task["seq"], "dispatch", "success")
         else:
             answer = await self.opencode.result(session, prompt)
         message = InboundMessage(**json.loads(task["payload"]))
@@ -532,6 +612,12 @@ class Bridge:
             cancelled = self.store.state(task_id) == "cancelling"
             text = "已取消。" if cancelled else "执行失败。"
             self.store.finish(task, "cancelled" if cancelled else "failed", f"{task_id} {text}", detail=str(error),
+                               notify=admitted(account, InboundMessage(**json.loads(task["payload"])), self.store))
+        except sqlite3.Error:
+            raise
+        except Exception as error:
+            log.exception("任务执行异常 task=%s", task_id)
+            self.store.finish(task, "failed", f"{task_id} 执行失败。", detail=type(error).__name__,
                               notify=admitted(account, InboundMessage(**json.loads(task["payload"])), self.store))
         finally:
             if self.store.state(task_id) not in {"uncertain", "cancelling"}:
@@ -601,12 +687,12 @@ class Bridge:
         seq = row["seq"]
         message = InboundMessage(**json.loads(row["payload"]))
         if not admitted(account, message, self.store):
-            self.store.delivery(seq, "failed")
+            self.store.delivery(seq, "failed", detail="access_denied")
             return True
         if row["task_id"] and row["kind"] != "accepted":
             task = self.store.task_for(message, row["task_id"], delegate=message.sender_id in account.task_delegates)
             if task is None or not self.task_scope_permitted(account, message, task):
-                self.store.delivery(seq, "failed")
+                self.store.delivery(seq, "failed", detail="access_denied")
                 return True
         reply_ref = row["reply_ref"] if time.time() - row["received"] < REPLY_WINDOW else None
         self.store.delivery(seq, "sending")
@@ -617,10 +703,12 @@ class Bridge:
                                 drop_reply_ref=reply_ref is not None)
             log.info("delivery deferred account=%s outbox=%d error=%s", account.id, seq, type(error).__name__)
         except DeliveryRejected as error:
-            self.store.delivery(seq, "failed")
+            errcode = getattr(error, "errcode", None)
+            self.store.delivery(seq, "failed", detail=f"企微接口返回 errcode={errcode}" if type(errcode) is int
+                                else type(error).__name__)
             log.warning("delivery rejected account=%s outbox=%d error=%s", account.id, seq, type(error).__name__)
         except Exception as error:
-            self.store.delivery(seq, "unconfirmed")
+            self.store.delivery(seq, "unconfirmed", detail=type(error).__name__)
             log.warning("delivery unconfirmed account=%s outbox=%d error=%s", account.id, seq, type(error).__name__)
         else:
             self.store.delivery(seq, "sent")
@@ -636,6 +724,8 @@ class Bridge:
             loops = [workers.create_task(self.execution_loop(workers)), workers.create_task(self.cancel_loop())]
             for account_id, channel in channels.items():
                 account = self.accounts[account_id]
+                if account.wecom_identity is not None:
+                    loops.append(workers.create_task(self.refresh_session_names(account)))
                 loops.extend((workers.create_task(channel.run()), workers.create_task(self.inbound_loop(account)),
                               workers.create_task(self.delivery_loop(account, channel))))
             await stopping.wait()

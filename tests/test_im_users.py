@@ -19,6 +19,7 @@ from bridge.domain import Account, InboundMessage
 from bridge.review import ReviewDecision
 from bridge.service import Bridge
 from bridge.store import Store
+from bridge.admin_records import Records
 from bridge.wecom import WeCom, _Session
 
 
@@ -765,14 +766,14 @@ def test_identity_freeze_keeps_inflight_messages_unregistered_after_init_complet
             identity = bridge.identity_cli(account)
             started = asyncio.Event()
             release = asyncio.Event()
-            original_find_user = identity.find_user
+            original_search_users = identity.search_users
 
-            async def delayed_find_user(name, sender_id):
+            async def delayed_search_users(name):
                 started.set()
                 await release.wait()
-                return await original_find_user(name, sender_id)
+                return await original_search_users(name)
 
-            monkeypatch.setattr(identity, "find_user", delayed_find_user)
+            monkeypatch.setattr(identity, "search_users", delayed_search_users)
             downloads = []
 
             async def forbidden_download(sources):
@@ -786,6 +787,9 @@ def test_identity_freeze_keeps_inflight_messages_unregistered_after_init_complet
             init_row = inbox_row(store, account.id, init_msg.message_id)
             init_task = asyncio.create_task(bridge.admit(account, init_row))
             await asyncio.wait_for(started.wait(), 5)
+            records = Records(tmp_path / "bridge.sqlite")
+            binding, = records.inbound(1, 10, type="binding", status="running")["items"]
+            assert {step["key"]: step["status"] for step in binding["steps"]} == {"format": "success", "cli": "running"}
 
             text_msg = incoming(account, "inflight-text", "等待登记时发送的文字", sender_id="sender-a")
             image_msg = incoming(account, "inflight-image", "等待登记时发送的截图", sender_id="sender-a",
@@ -800,6 +804,10 @@ def test_identity_freeze_keeps_inflight_messages_unregistered_after_init_complet
 
             release.set()
             await init_task
+            binding, = records.inbound(1, 10, type="binding")["items"]
+            assert {step["key"]: step["status"] for step in binding["steps"]} == {
+                "format": "success", "cli": "success", "verify": "success", "bind": "success",
+            }
             assert store.db.execute(
                 "SELECT 1 FROM im_users WHERE account_id=? AND sender_id=?",
                 (account.id, "sender-a"),

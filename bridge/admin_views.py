@@ -10,6 +10,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .admin_records import MAX_PAGE_SIZE, Records, REVIEW_OUTCOMES
+from .inbound_records import INBOUND_STATUSES, INBOUND_TYPES
 from .review import review_prompt
 from .service import reply_style_metadata
 
@@ -65,7 +66,8 @@ def filters(request, *names):
     values = {name: request.query.get(name) or None for name in names}
     if any(value and len(value) > 512 for value in values.values()):
         raise ValueError("筛选值过长。")
-    for name, choices in (("outcome", (*REVIEW_OUTCOMES, "started")), ("chat_type", ("single", "group"))):
+    for name, choices in (("outcome", (*REVIEW_OUTCOMES, "started")), ("chat_type", ("single", "group")),
+                          ("type", INBOUND_TYPES), ("status", INBOUND_STATUSES)):
         if values.get(name) is not None and values[name] not in choices:
             raise ValueError(f"不支持的筛选值：{name}。")
     return values
@@ -166,22 +168,32 @@ def register_views(app, manager, error_message):
 
     async def sessions(request):
         page, size = pagination(request)
-        return await asyncio.to_thread(records.sessions, page, size,
-                                       **filters(request, "channel", "account_id", "chat_type"))
+        return await asyncio.to_thread(records.sessions, page, size, accounts=session_config()[1],
+                                        **filters(request, "channel", "account_id", "chat_type"))
+
+    async def inbound(request):
+        page, size = pagination(request)
+        return await asyncio.to_thread(records.inbound, page, size,
+                                       **filters(request, "channel", "account_id", "chat_type", "type", "status"))
 
     async def im_users(request):
         page, size = pagination(request)
         return await asyncio.to_thread(records.im_users, page, size,
                                        **filters(request, "channel", "account_id", "q"))
 
-    async def session(request):
-        page, size = pagination(request)
+    def session_config():
         try:
-            data_root = config().root
+            current = config()
+            return current.root, current.accounts
         except (OSError, ValueError):
             # The task history and recorded workspaces remain available while repairing YAML.
-            data_root = None
-        return await asyncio.to_thread(records.session, request.match_info["id"], page, size, data_root=data_root)
+            return None, ()
+
+    async def session(request):
+        page, size = pagination(request)
+        data_root, accounts = session_config()
+        return await asyncio.to_thread(records.session, request.match_info["id"], page, size,
+                                       data_root=data_root, accounts=accounts)
 
     async def settings(_):
         settings = config()
@@ -216,6 +228,7 @@ def register_views(app, manager, error_message):
                           ("bots/{id}/reply-style", reply_style), ("reviewers/{id}/prompt", reviewer_prompt),
                           ("record-filters", record_filters),
                           ("reviews", reviews), (r"reviews/{id:[0-9]{1,19}}", review),
+                          ("inbound", inbound),
                           ("sessions", sessions), ("sessions/{id}", session), ("im-users", im_users),
                           ("system-settings", settings)):
         route(path, handler)

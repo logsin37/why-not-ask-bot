@@ -30,6 +30,7 @@ const COLUMNS = (open: (row: SessionRow) => void): Columns<SessionRow> => [
   { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string) => value || '—' },
   { title: '会话类型', dataIndex: 'chat_type', render: (value: string) => <ChatTypeTag chatType={value} /> },
+  { title: '会话名称', dataIndex: 'chat_name', ellipsis: true, render: (value: string | null) => value || '—' },
   { title: '会话 ID', dataIndex: 'chat_id', ellipsis: true, render: (value: string) => value || '—' },
   { title: '任务数', dataIndex: 'task_count', align: 'end', render: (value: number) => toCount(value) },
   { title: '最近活动', dataIndex: 'last_activity', render: (value: number | null) => formatDateTime(value) },
@@ -119,6 +120,7 @@ function SessionView({
           { key: 'channel', label: '渠道', children: channelLabel(detail.channel) },
           { key: 'account', label: 'Bot', children: detail.account_id || '—' },
           { key: 'type', label: '会话类型', children: <ChatTypeTag chatType={detail.chat_type} /> },
+          { key: 'name', label: '会话名称', children: detail.chat_name || '—' },
           { key: 'chat', label: '会话 ID', children: <Text copyable={{ text: detail.chat_id }}>{detail.chat_id || '—'}</Text> },
           { key: 'session', label: '会话标识', children: <Text copyable={{ text: detail.session_id }}>{detail.session_id}</Text> },
           {
@@ -300,7 +302,7 @@ export function SessionsPage() {
       <DetailDrawer
         open={drawer.isOpen}
         onClose={drawer.close}
-        title={current ? `会话 ${chatTypeLabel(current.chat_type)} · ${current.account_id}` : '会话'}
+        title={current ? `${current.chat_name || chatTypeLabel(current.chat_type)} · ${current.account_id}` : '会话'}
         extra={current ? <ChatTypeTag chatType={current.chat_type} /> : undefined}
       >
         {current && <SessionDetailBody key={current.session_id} sessionId={current.session_id} />}

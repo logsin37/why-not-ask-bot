@@ -104,10 +104,10 @@ async def assert_unaccepted(bridge, account, incoming, allowed_reasons):
         assert reason(bridge.store, seq) in allowed_reasons
     else:
         row = bridge.store.db.execute(
-            "SELECT 1 FROM inbox WHERE account_id=? AND message_id=?",
+            "SELECT processed, reason, payload FROM inbox WHERE account_id=? AND message_id=?",
             (account.id, incoming.message_id),
         ).fetchone()
-        assert row is None
+        assert tuple(row) == (1, "access_denied", '{"message_type": null}')
     count = bridge.store.db.execute(
         "SELECT COUNT(*) AS c FROM tasks WHERE account_id=?", (account.id,)
     ).fetchone()["c"]

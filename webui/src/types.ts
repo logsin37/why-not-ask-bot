@@ -78,9 +78,44 @@ export interface SessionRow {
   account_id: string;
   chat_type: string;
   chat_id: string;
+  chat_name: string | null;
   task_count: number;
   /** Unix seconds. */
   last_activity: number | null;
+}
+
+export type InboundType = 'conversation' | 'binding' | 'unknown';
+export type InboundStatus = 'completed' | 'running' | 'rejected' | 'error';
+export type InboundStepStatus = 'wait' | 'success' | 'running' | 'rejected' | 'error';
+
+export interface InboundStep {
+  key: string;
+  status: InboundStepStatus;
+  detail: string | null;
+  review_id?: number;
+  reason_code?: string | null;
+  http_status?: number | null;
+  finish_reason?: string | null;
+}
+
+export interface InboundRow {
+  seq: number;
+  received: number;
+  message_id: string;
+  channel: string;
+  account_id: string;
+  chat_type: string;
+  chat_id: string;
+  message_type: string | null;
+  task_id: string | null;
+  type: InboundType;
+  status: InboundStatus;
+  steps: InboundStep[];
+}
+
+export interface InboundFilter extends SessionFilter {
+  type?: string;
+  status?: string;
 }
 
 export interface Delivery {

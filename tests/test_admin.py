@@ -183,7 +183,7 @@ def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path
         path = state / "bridge.sqlite"
         path.write_bytes(b"corrupted-state-fixture")
         async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
-            for route in ("dashboard", "reviews", "sessions"):
+            for route in ("dashboard", "reviews", "inbound", "sessions"):
                 result = await browser.get("/api/" + route, headers={"Authorization": "Bearer fixture-token"})
                 assert result.status == 500
                 assert "DatabaseError" in (await result.json())["error"]
@@ -240,6 +240,16 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
             assert detail["response"] == {"verdict": "allow", "reason_code": "safe"}
             assert detail["usage"] == {"total_tokens": 8}
 
+            inbound = await (await browser.get("/api/inbound?status=error&account_id=wecom-a", headers=headers)).json()
+            assert inbound["total"] == 1
+            entry = inbound["items"][0]
+            assert entry["type"] == "conversation" and entry["message_id"] == "fixture-message"
+            assert {step["key"]: step["status"] for step in entry["steps"]} == {
+                "identity": "success", "review": "success", "dispatch": "success", "harness": "success", "reply": "error",
+            }
+            assert (await browser.get("/api/inbound", headers={"Authorization": "Bearer bad"})).status == 401
+            assert (await browser.get("/api/inbound?type=unsupported", headers=headers)).status == 400
+
             sessions = await (await browser.get("/api/sessions?account_id=wecom-a", headers=headers)).json()
             assert sessions["total"] == 1 and sessions["items"][0]["session_id"] == "sesfixture"
             session = await (await browser.get("/api/sessions/sesfixture?page=1&page_size=10", headers=headers)).json()
@@ -247,7 +257,7 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
             assert session["tasks"]["items"][0]["id"] == "t-fixture"
             assert session["tasks"]["items"][0]["deliveries"] == [{"kind": "final", "status": "failed"}]
 
-            payloads = [detail, session, latest, options,
+            payloads = [detail, session, latest, options, inbound,
                         await (await browser.get("/api/system-settings", headers=headers)).json()]
             for payload in payloads:
                 encoded = json.dumps(payload)

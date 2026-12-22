@@ -11,7 +11,7 @@ REVIEW_KEYS = {"id", "started", "channel", "account_id", "model", "outcome",
                "elapsed_ms", "inbox_seq", "reason_code"}
 REVIEW_DETAIL_KEYS = REVIEW_KEYS | {"http_status", "finish_reason", "usage",
                                     "request_options", "request_payload", "response", "provider_response"}
-SESSION_KEYS = {"session_id", "channel", "account_id", "chat_type", "chat_id",
+SESSION_KEYS = {"session_id", "channel", "account_id", "chat_type", "chat_id", "chat_name",
                 "task_count", "last_activity"}
 TASK_KEYS = {"id", "received", "state", "model", "request_text", "result", "detail", "deliveries"}
 
@@ -180,6 +180,9 @@ def test_sessions_and_nested_tasks_paginate_with_per_task_deliveries(seeded_stor
     add_chat(store, "alpha", "single", "user-1", "ses-alpha")
     add_chat(store, "beta", "group", "group-1", "ses-beta")
     add_chat(store, "alpha", "single", "user-2", "ses-empty")
+    store.remember_chat_name(("beta", "group", "group-1"), "项目讨论")
+    with store.db:
+        store.db.execute("INSERT INTO im_users VALUES (?,?,?,?,?,?,?,?)", ("alpha", "user-1", "张三", None, "[]", None, 1, 1))
     add_task(store, 10, "task-10", account_id="alpha", chat_type="single", chat_id="user-1",
              session_id="ses-alpha", received=100, state="cancelled")
     add_task(store, 11, "task-11", account_id="alpha", chat_type="single", chat_id="user-1",
@@ -200,11 +203,12 @@ def test_sessions_and_nested_tasks_paginate_with_per_task_deliveries(seeded_stor
     assert [item["session_id"] for item in sessions["items"]] == ["ses-alpha", "ses-beta"]
     assert sessions["items"][0] == {
         "session_id": "ses-alpha", "channel": "wecom", "account_id": "alpha",
-        "chat_type": "single", "chat_id": "user-1", "task_count": 3, "last_activity": 300.0,
+        "chat_type": "single", "chat_id": "user-1", "chat_name": "张三", "task_count": 3, "last_activity": 300.0,
     }
+    assert sessions["items"][1]["chat_name"] == "项目讨论"
     assert records.sessions(2, 2)["items"] == [{
         "session_id": "ses-empty", "channel": "wecom", "account_id": "alpha",
-        "chat_type": "single", "chat_id": "user-2", "task_count": 0, "last_activity": None,
+        "chat_type": "single", "chat_id": "user-2", "chat_name": None, "task_count": 0, "last_activity": None,
     }]
     assert [item["session_id"] for item in records.sessions(1, 10, account_id="alpha")["items"]] == [
         "ses-alpha", "ses-empty",
@@ -252,6 +256,7 @@ def test_missing_database_returns_empty_views_without_creating_files(tmp_path):
     assert records.latest_review() is None
     assert records.latest_review("model-a") is None
     assert records.sessions(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
+    assert records.inbound(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
     assert records.session("missing", 1, 10) is None
     overview = records.overview()
     assert overview["today"] == {"allow": 0, "block": 0, "error": 0}
@@ -260,6 +265,35 @@ def test_missing_database_returns_empty_views_without_creating_files(tmp_path):
 
     assert not path.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_inbound_projects_pre_upgrade_failure_and_rejected_callback(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    add_message(store, 1, "alpha", 10, payload='{"has_images":true,"text":"PRIVATE"}')
+    add_review(store, 1, 1, started=10, outcome="error", reason_code="http_error")
+    store.db.execute("UPDATE review_calls SET http_status=400 WHERE id=1")
+    store.close_inbox(1, "review_error", "PRIVATE REPLY", "PRIVATE REF")
+    store.db.execute("UPDATE outbox SET status='sent'")
+    add_message(store, 2, "alpha", 20, payload='{"message_type":"emotion"}')
+    store.close_inbox(2, "unsupported_type")
+    with store.db:
+        store.db.execute("DROP TABLE inbound_steps")
+        store.db.execute("DROP TABLE delivery_diagnostics")
+
+    records = Records(path)
+    first = records.inbound(1, 1)
+    assert first["total"] == 2
+    unknown, = first["items"]
+    assert (unknown["type"], unknown["status"], unknown["message_type"]) == ("unknown", "rejected", "emotion")
+    assert [(step["key"], step["status"]) for step in unknown["steps"]] == [("unknown", "rejected")]
+    error, = records.inbound(2, 1)["items"]
+    assert records.inbound(1, 10, status="error")["items"] == [error]
+    assert error["task_id"] is None and "PRIVATE" not in json.dumps(error)
+    steps = {step["key"]: step for step in error["steps"]}
+    assert steps["image"]["status"] == "success" and steps["reply"]["status"] == "success"
+    assert (steps["review"]["status"], steps["review"]["http_status"], steps["review"]["review_id"]) == ("error", 400, 1)
+    assert "dispatch" not in steps and "harness" not in steps
 
 
 def test_overview_counts_seven_local_days_and_lists_review_errors(seeded_store):

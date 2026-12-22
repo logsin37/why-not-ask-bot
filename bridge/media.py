@@ -3,12 +3,13 @@
 import asyncio
 import base64
 import logging
+import math
 from contextvars import ContextVar
 from io import BytesIO
 from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 from aibot.crypto_utils import decrypt_file
 
 
@@ -20,9 +21,10 @@ DOWNLOAD_TIMEOUT = 45.0
 # OpenCode 的默认图像处理预算：最长边 2000 像素，Base64 部分 5 MiB。
 MODEL_IMAGE_EDGE = 2000
 MODEL_IMAGE_BYTES = (5 * MIB // 4) * 3
-# 动图保留原文件；以 OpenCode 20 MiB 单附件和 DeepSeek 48 MiB 请求体为边界。
 MODEL_ANIMATION_BYTES = 20 * MIB
 MODEL_ANIMATION_EDGE = 8192
+MODEL_ANIMATION_FRAMES = 120
+MODEL_ANIMATION_PIXELS = 160_000_000  # 每帧按完整画布计，约束解码总量。
 MODEL_BATCH_BYTES = 35 * MIB  # Base64 后约 46.7 MiB，给正文和 JSON 留余量。
 MODEL_IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
 
@@ -39,6 +41,10 @@ class ImageError(ValueError):
 
 class ImageSizeError(ImageError):
     """可向发送者说明的图片过大错误。"""
+
+
+class ImageDownloadTimeout(ImageError):
+    """可向发送者说明的企微图片下载超时。"""
 
 
 class _MediaLogFilter(logging.Filter):
@@ -82,10 +88,10 @@ def _download_size_error(number: int, size: int, *, partial: bool) -> ImageSizeE
                           f"（{prefix} {amount}）。请裁剪或压缩后再发。")
 
 
-async def _download(client: httpx.AsyncClient, url: str, number: int) -> bytes:
+async def _download_once(client: httpx.AsyncClient, url: str, number: int) -> bytes:
     async with client.stream("GET", url) as response:
         if response.status_code != 200:
-            raise ImageError("企业微信图片下载失败")
+            raise ImageError(f"第 {number} 张企微图片下载失败（HTTP {response.status_code}）")
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             raise ImageError("企业微信图片响应使用了不支持的编码")
 
@@ -111,26 +117,76 @@ async def _download(client: httpx.AsyncClient, url: str, number: int) -> bytes:
         return bytes(data)
 
 
+async def _download(client: httpx.AsyncClient, url: str, number: int) -> bytes:
+    try:
+        return await _download_once(client, url, number)
+    except (httpx.ConnectTimeout, httpx.ReadTimeout) as error:
+        # 同一已校验 URL 的幂等 GET；只重试下载，不重跑审核或下发。
+        logging.getLogger(__name__).info("企微图片首次下载超时，重试第 %d 张：%s", number, type(error).__name__)
+        try:
+            return await _download_once(client, url, number)
+        except (httpx.ConnectTimeout, httpx.ReadTimeout) as error:
+            stage = "连接" if isinstance(error, httpx.ConnectTimeout) else "读取"
+            raise ImageDownloadTimeout(f"第 {number} 张企微图片下载{stage}超时（已重试 1 次）。") from None
+
+
+def _animation_sheet(source: Image.Image, data_size: int, number: int) -> Image.Image:
+    width, height = source.size
+    if data_size > MODEL_ANIMATION_BYTES or max(width, height) > MODEL_ANIMATION_EDGE:
+        raise ImageSizeError(f"第 {number} 张动图超过单张 {MODEL_ANIMATION_BYTES // MIB} MiB 或最长边 "
+                             f"{MODEL_ANIMATION_EDGE} 像素的处理上限。请缩小后再发。")
+    limit = min(MODEL_ANIMATION_FRAMES, MODEL_ANIMATION_PIXELS // (width * height))
+    # 有界计数，避免用 n_frames 扫描任意长度的动图。APNG 的封面也作为一帧保留。
+    for frame in range(1, limit + 1):
+        try:
+            source.seek(frame)
+        except EOFError:
+            count = frame
+            break
+    else:
+        raise ImageSizeError(f"第 {number} 张动图超过此分辨率下的 {limit} 帧处理上限。请缩小或截短后再发。")
+
+    caption, gap, min_width = 16, 4, 36
+    min_columns = math.ceil(count / (MODEL_IMAGE_EDGE // (caption + 1)))
+    columns = min(count, MODEL_IMAGE_EDGE // min_width,
+                  max(min_columns, math.ceil(math.sqrt(count * height / width))))
+    rows = math.ceil(count / columns)
+    scale = min(1, (MODEL_IMAGE_EDGE // columns - gap) / width,
+                (MODEL_IMAGE_EDGE // rows - caption) / height)
+    frame_size = max(1, int(width * scale)), max(1, int(height * scale))
+    cell_width = max(min_width, frame_size[0] + gap)
+    cell_height = frame_size[1] + caption
+    sheet = Image.new("RGB", (columns * cell_width, rows * cell_height), "#e9e9e9")
+    draw = ImageDraw.Draw(sheet)
+    for frame in range(count):
+        source.seek(frame)
+        with source.convert("RGBA") as rgba:
+            image = rgba.resize(frame_size, Image.Resampling.LANCZOS)
+        x, y = frame % columns * cell_width, frame // columns * cell_height
+        draw.text((x + 2, y + 1), str(frame + 1), fill="black")
+        left, top = x + (cell_width - image.width) // 2, y + caption
+        draw.rectangle((left, top, left + image.width - 1, top + image.height - 1), fill="white")
+        sheet.paste(image, (left, top), image)
+    return sheet
+
+
 def _normalize(data: bytes, number: int) -> tuple[str, bytes]:
     try:
         with Image.open(BytesIO(data), formats=MODEL_IMAGE_FORMATS) as source:
             mime = f"image/{source.format.lower()}"
             width, height = source.size
-            if len(data) <= MODEL_IMAGE_BYTES and max(width, height) <= MODEL_IMAGE_EDGE:
-                return mime, data
             if width * height > MAX_IMAGE_PIXELS:
                 limit = MAX_IMAGE_PIXELS // 1_000_000
                 raise ImageSizeError(f"第 {number} 张图片分辨率为 {width} × {height}，超过可处理的 {limit} 百万像素。"
                                      "请缩小或裁剪后再发。")
             if getattr(source, "is_animated", False):
-                if len(data) <= MODEL_ANIMATION_BYTES and max(width, height) <= MODEL_ANIMATION_EDGE:
-                    return mime, data
-                raise ImageSizeError(f"第 {number} 张动图（约 {len(data) / MIB:.2f} MiB，{width} × {height} 像素）"
-                                     f"超过单张动图 {MODEL_ANIMATION_BYTES // MIB} MiB 或最长边 "
-                                     f"{MODEL_ANIMATION_EDGE} 像素的处理上限。请缩小后再发。")
-
-            source.thumbnail((MODEL_IMAGE_EDGE, MODEL_IMAGE_EDGE), Image.Resampling.LANCZOS)
-            image = ImageOps.exif_transpose(source)
+                image = _animation_sheet(source, len(data), number)
+                mime = "image/png"
+            elif len(data) <= MODEL_IMAGE_BYTES and max(width, height) <= MODEL_IMAGE_EDGE:
+                return mime, data
+            else:
+                source.thumbnail((MODEL_IMAGE_EDGE, MODEL_IMAGE_EDGE), Image.Resampling.LANCZOS)
+                image = ImageOps.exif_transpose(source)
             if mime == "image/png" or "A" in image.getbands() or "transparency" in image.info:
                 with BytesIO() as output:
                     image.save(output, format="PNG")
@@ -199,8 +255,10 @@ async def download_images(sources: list[dict[str, str]]) -> list[str]:
                         raise ImageSizeError(f"加上第 {number} 张后，图片处理后合计约 {prepared_bytes / MIB:.2f} MiB，"
                                              f"超过单次审核的 {MODEL_BATCH_BYTES // MIB} MiB 图片预算。请分成几条消息发送。")
                     result.append(f"data:{mime};base64,{base64.b64encode(image).decode('ascii')}")
-    except (TimeoutError, httpx.TimeoutException):
-        raise ImageError("企业微信图片下载超时") from None
+    except TimeoutError:
+        raise ImageDownloadTimeout(f"企微图片下载和处理超过 {DOWNLOAD_TIMEOUT} 秒总时限。") from None
+    except httpx.TimeoutException:
+        raise ImageDownloadTimeout("企微图片下载超时。") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise ImageError("企业微信图片下载失败") from None
     finally:

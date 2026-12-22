@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS inbox (
 CREATE TABLE IF NOT EXISTS inbox_images (
     inbox_seq INTEGER PRIMARY KEY REFERENCES inbox(seq), sources TEXT, files TEXT
 );
+CREATE TABLE IF NOT EXISTS inbound_steps (
+    inbox_seq INTEGER NOT NULL REFERENCES inbox(seq), step TEXT NOT NULL,
+    status TEXT NOT NULL, detail TEXT, PRIMARY KEY(inbox_seq, step)
+);
 CREATE TABLE IF NOT EXISTS review_calls (
     id INTEGER PRIMARY KEY, inbox_seq INTEGER REFERENCES inbox(seq),
     model TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, request_options TEXT NOT NULL,
@@ -52,6 +56,10 @@ CREATE TABLE IF NOT EXISTS chats (
 CREATE TABLE IF NOT EXISTS session_workspaces (
     session_id TEXT PRIMARY KEY REFERENCES chats(session_id), directory TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_names (
+    account_id TEXT NOT NULL REFERENCES accounts(id), chat_type TEXT NOT NULL,
+    chat_id TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(account_id, chat_type, chat_id)
+);
 CREATE TABLE IF NOT EXISTS tasks (
     seq INTEGER PRIMARY KEY REFERENCES inbox(seq), id TEXT NOT NULL UNIQUE,
     account_id TEXT NOT NULL, chat_type TEXT NOT NULL, chat_id TEXT NOT NULL,
@@ -71,6 +79,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0, UNIQUE(inbox_seq, kind)
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status, inbox_seq, seq);
+CREATE TABLE IF NOT EXISTS delivery_diagnostics (
+    outbox_seq INTEGER PRIMARY KEY REFERENCES outbox(seq), detail TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(account_id, processed, seq);
 CREATE TABLE IF NOT EXISTS im_users (
     account_id TEXT NOT NULL REFERENCES accounts(id), sender_id TEXT NOT NULL,
@@ -113,6 +124,8 @@ class Store:
             if recover:
                 self.db.execute("UPDATE outbox SET status='unconfirmed' WHERE status='sending'")
                 self.db.execute("UPDATE tasks SET state='queued' WHERE state='running' AND submitted=0")
+                self.db.execute("DELETE FROM inbound_steps WHERE step='dispatch' AND status='running' AND inbox_seq IN (SELECT seq FROM tasks WHERE state='queued')")
+                self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq IN (SELECT seq FROM inbox WHERE processed=0)")
 
     def access_override(self, account_id: str, scope: str, external_id: str) -> RoleBinding | None:
         row = self.db.execute("""
@@ -147,26 +160,52 @@ class Store:
             WHERE account_id=? ORDER BY scope,external_id
         """, (account_id,)).fetchall()
 
-    def receive(self, message: InboundMessage, *, images: bool = True) -> bool:
+    def receive(self, message: InboundMessage, *, images: bool = True, rejection: str | None = None) -> bool:
         payload = asdict(message)
         sources = payload.pop("image_sources")
+        payload.pop("callback_rejection")
         if not message.has_images:
             payload.pop("has_images")  # Keep the existing text-only payload format.
         if message.is_plain_text_message is None:
             payload.pop("is_plain_text_message")
         if message.identity_registered is None:
             payload.pop("identity_registered")
+        if message.message_type is None:
+            payload.pop("message_type")
+        if not message.binding:
+            payload.pop("binding")
+        if rejection:
+            # Rejected callbacks are records only: no text, quotes, reply token or media credentials.
+            payload = {"message_type": message.message_type}
         with self.db:
             row = self.db.execute("""
-                INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received)
-                VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO NOTHING
+                INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received,processed,reason)
+                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(account_id,message_id) DO NOTHING
             """, (message.account_id, message.message_id, message.chat_type, message.chat_id,
-                  json.dumps(payload, ensure_ascii=False), time.time()))
+                  json.dumps(payload, ensure_ascii=False), time.time(), int(rejection is not None), rejection))
             # Unregistered senders only get the registration guide: keep their images out of the queue.
-            if row.rowcount and sources and images:
+            if row.rowcount and not rejection and sources and images:
                 self.db.execute("INSERT INTO inbox_images(inbox_seq,sources) VALUES (?,?)",
                                 (row.lastrowid, json.dumps(sources)))
         return bool(row.rowcount)
+
+    def _inbound_step(self, seq: int, step: str, status: str, detail: str | None = None):
+        self.db.execute("""
+            INSERT INTO inbound_steps VALUES (?,?,?,?) ON CONFLICT(inbox_seq,step) DO UPDATE
+            SET status=excluded.status, detail=excluded.detail
+        """, (seq, step, status, detail))
+
+    def inbound_step(self, seq: int, step: str, status: str, detail: str | None = None):
+        with self.db:
+            self._inbound_step(seq, step, status, detail)
+
+    def fail_inbound(self, seq: int, error: str):
+        step = self.db.execute(
+            "SELECT step FROM inbound_steps WHERE inbox_seq=? AND status='running'", (seq,)
+        ).fetchone()
+        binding = self.db.execute("SELECT 1 FROM inbound_steps WHERE inbox_seq=? AND step='format'", (seq,)).fetchone()
+        fallback = "format" if binding else "identity"
+        self.close_inbox(seq, "internal_error", failure=(step["step"] if step else fallback, "error", error))
 
     def im_user(self, account_id: str, sender_id: str):
         """已核实的企微身份；旧缓存长期有效，没有强制过期。"""
@@ -187,6 +226,7 @@ class Store:
                   json.dumps(profile.departments, ensure_ascii=False), profile.position, now, now))
             self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
             self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (seq,))
+            self._inbound_step(seq, "bind", "success")
             self._outbox(seq, "reply", response, reply_ref)
 
     def image_sources(self, seq: int) -> list[dict[str, str]]:
@@ -230,12 +270,14 @@ class Store:
                         (seq, kind, task_id, text, reply_ref))
 
     def close_inbox(self, seq: int, reason: str, response: str | None = None, reply_ref: str | None = None,
-                    task_id: str | None = None):
+                     task_id: str | None = None, *, failure: tuple[str, str, str] | None = None):
         with self.db:
             self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
             self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (seq,))
             if response:
                 self._outbox(seq, "reply", response, reply_ref, task_id)
+            if failure:
+                self._inbound_step(seq, *failure)
 
     def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
                write_paths: list[str], target_scope: dict, *, images: list[str] | None = None):
@@ -253,6 +295,7 @@ class Store:
                   "msg_" + uuid4().hex, chat["session_id"], parent_id, message.text,
                   json.dumps(target_scope, ensure_ascii=False), json.dumps(write_paths)))
             self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=?", (seq,))
+            self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq=? AND step='dispatch' AND status='running'", (seq,))
             if images:
                 self.db.execute("""
                     INSERT INTO inbox_images(inbox_seq,files) VALUES (?,?)
@@ -263,6 +306,22 @@ class Store:
 
     def chat(self, key: tuple[str, str, str]):
         return self.db.execute("SELECT * FROM chats WHERE account_id=? AND chat_type=? AND chat_id=?", key).fetchone()
+
+    def remember_chat_name(self, key: tuple[str, str, str], name: str) -> None:
+        with self.db:
+            self.db.execute("""
+                INSERT INTO chat_names VALUES (?,?,?,?) ON CONFLICT(account_id,chat_type,chat_id)
+                DO UPDATE SET name=excluded.name WHERE name<>excluded.name
+            """, (*key, name))
+
+    def group_chats(self, account_id: str) -> list[str]:
+        return [row["chat_id"] for row in self.db.execute(
+            "SELECT chat_id FROM chats WHERE account_id=? AND chat_type='group'", (account_id,)
+        )]
+
+    def chat_name(self, key: tuple[str, str, str]) -> str | None:
+        row = self.db.execute("SELECT name FROM chat_names WHERE account_id=? AND chat_type=? AND chat_id=?", key).fetchone()
+        return row["name"] if row else None
 
     def remember_workspace(self, session_id: str, directory: Path) -> None:
         with self.db:
@@ -334,9 +393,13 @@ class Store:
             self._outbox(seq, "reply", response, message.reply_ref)
 
     def finish(self, task, state: str, status_text: str, *, result: str | None = None, detail: str | None = None,
-               notify: bool = True):
+               notify: bool = True, dispatch_rejection: str | None = None):
         with self.db:
             self.db.execute("UPDATE tasks SET state=?, result=?, detail=? WHERE id=?", (state, result, detail, task["id"]))
+            if dispatch_rejection:
+                self._inbound_step(task["seq"], "dispatch", "rejected", dispatch_rejection)
+            if state == "succeeded" and not notify:
+                self._inbound_step(task["seq"], "reply", "rejected", "access_denied")
             if state in {"succeeded", "failed", "cancelled"}:
                 self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
             if notify:
@@ -354,12 +417,17 @@ class Store:
             ORDER BY o.seq LIMIT 1
         """, (account_id, time.time())).fetchone()
 
-    def delivery(self, seq: int, status: str, *, delay: float = 0, drop_reply_ref: bool = False):
+    def delivery(self, seq: int, status: str, *, delay: float = 0, drop_reply_ref: bool = False,
+                 detail: str | None = None):
         with self.db:
             self.db.execute("""
                 UPDATE outbox SET status=?, due=?, attempts=attempts+?,
                     reply_ref=CASE WHEN ? THEN NULL ELSE reply_ref END WHERE seq=?
             """, (status, time.time() + delay, int(status == "sending"), drop_reply_ref, seq))
+            if detail:
+                self.db.execute("INSERT OR REPLACE INTO delivery_diagnostics VALUES (?,?)", (seq, detail))
+            else:
+                self.db.execute("DELETE FROM delivery_diagnostics WHERE outbox_seq=?", (seq,))
 
     def delivery_status(self, task_id: str) -> str | None:
         row = self.db.execute("SELECT status FROM outbox WHERE task_id=? AND kind='final'", (task_id,)).fetchone()

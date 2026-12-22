@@ -1,0 +1,181 @@
+"""Project the inbound flow from the inbox, review logs, tasks and delivery acknowledgements."""
+
+INBOUND_TYPES = ("conversation", "binding", "unknown")
+INBOUND_STATUSES = ("completed", "running", "rejected", "error")
+
+CALLBACK_REJECTIONS = {
+    "unsupported_type": "Bridge 不支持此企微消息类型。",
+    "group_image": "企微群聊的独立图片回调不在当前支持范围内。",
+    "invalid_callback": "企微回调缺少有效的回复标识。",
+    "oversize_message": "企微消息正文超过长度上限。",
+    "empty_message": "企微消息没有可处理的正文或附件。",
+}
+DETAILS = {
+    **CALLBACK_REJECTIONS,
+    "access_denied": "当前会话或任务不再具备所需授权，Bridge 未继续处理。",
+    "unregistered": "发言人在收到消息时还未完成此 Bot 的身份绑定。",
+    "identity_invalid": "请整条发送【userInit:企微姓名】，姓名不能为空，不能带引用或附件。",
+    "identity_unverified": "通讯录结果中没有与回调发送者 ID 精确匹配的唯一人员。",
+    "task_denied": "找不到可操作的任务，或命令格式不正确。",
+    "image_error": "图片读取失败；旧记录未保存具体原因。",
+    "review_error": "审核接口未返回有效结论。",
+    "review_blocked": "安全预检拒绝了这条请求。",
+    "model_no_images": "当前 Harness 执行模型不支持图片。",
+    "history_scope_denied": "会话历史使用了当前授权未覆盖的资源。",
+    "timeout": "企微 CLI 查询超时。",
+    "unavailable": "企微 CLI 暂不可用。",
+    "unauthorized": "企微 CLI 尚未授权。",
+    "bot_mismatch": "企微 CLI 授权的 Bot 与当前配置不一致。",
+    "cli_failed": "企微 CLI 调用失败。",
+    "failed": "企微 CLI 调用失败。",
+    "invalid_response": "企微 CLI 返回了无效响应。",
+    "cancelled": "任务已取消。",
+}
+
+INBOUND_SELECT = """
+    SELECT i.seq, i.received, i.message_id, a.channel, i.account_id, i.chat_type, i.chat_id,
+           i.processed, i.reason,
+           json_extract(i.payload, '$.message_type') AS message_type,
+           json_extract(i.payload, '$.has_images') AS has_images,
+           t.id AS task_id, t.state AS task_state, t.submitted AS submitted, t.detail AS task_detail,
+           d.status AS dispatch_status,
+           r.id AS review_id, r.outcome AS review_outcome, r.reason_code AS review_reason,
+           r.http_status, r.finish_reason,
+           o.status AS reply_status, o.attempts AS reply_attempts, dd.detail AS reply_detail,
+           CASE
+             WHEN i.reason IN ('unsupported_type','group_image','invalid_callback','oversize_message','empty_message') THEN 'unknown'
+             WHEN json_extract(i.payload, '$.binding') OR i.reason GLOB 'identity_*' AND i.reason != 'identity_denied'
+                  OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.step='format') THEN 'binding'
+             ELSE 'conversation'
+           END AS type,
+           CASE
+             WHEN i.reason IN ('review_error','internal_error') OR t.state='uncertain'
+               OR t.state='failed' AND (d.status IS NULL OR d.status!='rejected')
+               OR o.status IN ('failed','unconfirmed') AND dd.detail IS NOT 'access_denied'
+               OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.status='error')
+               OR i.reason='image_error' AND NOT EXISTS (
+                  SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.step='image')
+               OR i.reason IN ('identity_failed','identity_timeout','identity_unavailable','identity_cli_failed',
+                               'identity_invalid_response','identity_unauthorized','identity_bot_mismatch') THEN 'error'
+             WHEN t.state='cancelled' OR dd.detail='access_denied'
+               OR i.reason IN ('unsupported_type','group_image','invalid_callback','oversize_message','empty_message',
+                               'access_denied','identity_denied','identity_invalid','identity_unverified',
+                               'unregistered','task_denied','review_blocked','image_error')
+               OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.status='rejected') THEN 'rejected'
+             WHEN i.processed=0 AND t.id IS NULL OR t.state IN ('queued','running','cancelling')
+               OR o.status IN ('pending','sending') THEN 'running'
+             ELSE 'completed'
+           END AS status
+    FROM inbox i JOIN accounts a ON a.id=i.account_id
+    LEFT JOIN tasks t ON t.seq=i.seq
+    LEFT JOIN inbound_steps d ON d.inbox_seq=i.seq AND d.step='dispatch'
+    LEFT JOIN review_calls r ON r.id=(SELECT id FROM review_calls WHERE inbox_seq=i.seq ORDER BY id DESC LIMIT 1)
+    LEFT JOIN outbox o ON o.inbox_seq=i.seq AND o.kind=CASE WHEN t.id IS NULL THEN 'reply' ELSE 'final' END
+    LEFT JOIN delivery_diagnostics dd ON dd.outbox_seq=o.seq
+"""
+
+
+class InboundFlow:
+    def __init__(self, row, steps):
+        self.row = row
+        self.steps = steps
+
+    def set(self, step, status, detail=None, **metadata):
+        self.steps[step] = {"key": step, "status": status, "detail": DETAILS.get(detail, detail), **metadata}
+
+    def infer(self, step, status, detail=None):
+        if step not in self.steps:
+            self.set(step, status, detail)
+
+    def review(self):
+        row = self.row
+        status = {"allow": "success", "block": "rejected", "error": "error"}.get(row["review_outcome"])
+        if status is None:
+            status = {"review_error": "error", "review_blocked": "rejected"}.get(row["reason"])
+        if status is None and row["task_id"]:
+            status = "success"
+        if status is not None and (row["processed"] or row["task_id"]):
+            self.infer("review", status, row["reason"] if status != "success" else None)
+        if "review" in self.steps and row["review_id"] is not None:
+            self.steps["review"].update(review_id=row["review_id"], reason_code=row["review_reason"],
+                                        http_status=row["http_status"], finish_reason=row["finish_reason"])
+
+    def task(self):
+        row = self.row
+        state = row["task_state"]
+        if not state:
+            return
+        confirmed = row["dispatch_status"] == "success"
+        if state in {"failed", "uncertain", "cancelled"}:
+            status = "rejected" if state == "cancelled" else "error"
+            if row["dispatch_status"] != "rejected":
+                step = "harness" if confirmed else "dispatch"
+                detail = "cancelled" if state == "cancelled" else (
+                    row["task_detail"] or f"请在会话记录中查看任务 {row['task_id']} 的详情。")
+                self.set(step, status, detail)
+        if state == "succeeded" or state in {"running", "cancelling"} and confirmed:
+            self.set("harness", "success" if state == "succeeded" else "running")
+        if state == "succeeded":
+            self.set("dispatch", "success")
+        elif state in {"running", "cancelling"} and row["submitted"]:
+            self.infer("dispatch", "running")
+
+    def conversation(self):
+        row = self.row
+        reason = row["reason"]
+        if reason in {"access_denied", "identity_denied", "unregistered"}:
+            self.infer("identity", "rejected", "access_denied" if reason == "identity_denied" else reason)
+        elif row["processed"] or row["task_id"]:
+            self.infer("identity", "success")
+        if reason == "task_denied":
+            self.infer("command", "rejected", reason)
+        elif reason in {"query", "cancel"}:
+            self.infer("command", "success")
+        if reason == "image_error":
+            self.infer("image", "error", reason)
+        elif row["has_images"] and (row["review_id"] or row["task_id"] or reason in {"review_error", "review_blocked"}):
+            self.infer("image", "success")
+        self.review()
+        self.task()
+
+    def binding(self):
+        reason = self.row["reason"]
+        if reason == "identity_invalid":
+            self.infer("format", "rejected", reason)
+        elif reason:
+            self.infer("format", "success")
+        if reason in {"identity_registered", "identity_unverified"}:
+            self.infer("cli", "success")
+            self.infer("verify", "success" if reason == "identity_registered" else "rejected", reason)
+        elif reason and reason.startswith("identity_") and reason not in {"identity_invalid", "identity_denied"}:
+            self.infer("cli", "error", reason.removeprefix("identity_"))
+        if reason == "identity_registered":
+            self.infer("bind", "success")
+
+    def reply(self):
+        status, detail = self.row["reply_status"], self.row["reply_detail"]
+        if status in {"sending", "sent"}:
+            self.set("reply", {"sending": "running", "sent": "success"}[status])
+        elif status == "pending" and self.row["reply_attempts"]:
+            self.set("reply", "running", "上次未发出，等待重试。")
+        elif detail == "access_denied":
+            self.set("reply", "rejected", detail)
+        elif status == "failed":
+            self.set("reply", "error", detail or "企微回复发送失败。")
+        elif status == "unconfirmed":
+            message = "未取得企微送达确认。"
+            self.set("reply", "error", f"{message}（{detail}）" if detail else message)
+
+    def project(self):
+        row = self.row
+        if row["type"] == "unknown":
+            self.set("unknown", "rejected", row["reason"])
+        else:
+            if row["type"] == "binding":
+                self.binding()
+            else:
+                self.conversation()
+            self.reply()
+        fields = ("seq", "received", "message_id", "channel", "account_id", "chat_type", "chat_id",
+                  "message_type", "task_id", "type", "status")
+        return {**{field: row[field] for field in fields}, "steps": list(self.steps.values())}

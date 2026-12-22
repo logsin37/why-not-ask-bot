@@ -4,6 +4,8 @@ import type {
   DashboardData,
   ImUserFilter,
   ImUserRow,
+  InboundFilter,
+  InboundRow,
   Page,
   RecordFilters,
   ReplyStylePreview,
@@ -121,6 +123,8 @@ export const api = {
     request<Page<ReviewRow>>('/reviews', { ...options, query }),
   sessions: (query: PageQuery & SessionFilter, options?: RequestOptions) =>
     request<Page<SessionRow>>('/sessions', { ...options, query }),
+  inbound: (query: PageQuery & InboundFilter, options?: RequestOptions) =>
+    request<Page<InboundRow>>('/inbound', { ...options, query }),
   imUsers: (query: PageQuery & ImUserFilter, options?: RequestOptions) =>
     request<Page<ImUserRow>>('/im-users', { ...options, query }),
   bot: (id: string, options?: RequestOptions) => request<BotDetail>(`/bots/${segment(id)}`, options),

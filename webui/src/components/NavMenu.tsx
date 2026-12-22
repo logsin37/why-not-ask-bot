@@ -1,6 +1,7 @@
 import {
   AuditOutlined,
   DashboardOutlined,
+  InboxOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
   SettingOutlined,
@@ -26,6 +27,7 @@ export const NAV_ITEMS: MenuProps['items'] = [
       { key: '/bots', icon: <WechatWorkOutlined />, label: '机器人管理' },
       { key: '/reviewers', icon: <SafetyCertificateOutlined />, label: '审核器管理' },
       { key: '/reviews', icon: <AuditOutlined />, label: '审核记录' },
+      { key: '/inbound', icon: <InboxOutlined />, label: '消息入站记录' },
       { key: '/sessions', icon: <RobotOutlined />, label: '会话记录' },
       { key: '/im-users', icon: <TeamOutlined />, label: 'IM 用户' },
     ],

@@ -55,3 +55,40 @@ body { margin: 0; }
   .page-header { align-items: flex-start; flex-direction: column; gap: 10px; }
   .record-link { max-width: 260px; }
 }
+.inbound-steps {
+  min-width: 420px;
+}
+
+.inbound-legend {
+  margin-bottom: 12px;
+  color: #595959;
+}
+
+.inbound-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.inbound-step-button,
+.inbound-step-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+}
+
+.inbound-step-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.inbound-step-button:hover,
+.inbound-step-button:focus-visible {
+  background: #f0f0f0;
+  outline: 1px solid currentColor;
+}
