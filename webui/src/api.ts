@@ -1,4 +1,6 @@
 import type {
+  AttachmentFilter,
+  AttachmentRow,
   BotDetail,
   BotRow,
   DashboardData,
@@ -87,16 +89,47 @@ function describe(status: number, payload: unknown): string {
 
 /** GET-only JSON request against the admin API. `signal` cancels the fetch and drops late results. */
 export async function request<T>(path: string, { signal, query }: RequestOptions & { query?: object } = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  const response = await send(path, { signal, query, accept: 'application/json' });
+  const payload: unknown = await response.json().catch(() => undefined);
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return payload as T;
+}
+
+/** Authenticated GET for binary content. The browser never loads attachment URLs directly, so the
+ *  Bearer token (token mode) travels in the header and error bodies still arrive as ApiError. */
+export async function requestBlob(path: string, options?: RequestOptions): Promise<Blob> {
+  const response = await send(path, { ...options, accept: '*/*' });
+  const blob = await response.blob();
+  if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return blob;
+}
+
+/** Authenticated GET whose success body is plain text (source previews); errors still decode as JSON. */
+export async function requestText(path: string, options?: RequestOptions): Promise<string> {
+  const response = await send(path, { ...options, accept: 'text/plain' });
+  const text = await response.text();
+  if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  return text;
+}
+
+function authHeaders(accept: string): Record<string, string> {
+  const headers: Record<string, string> = { Accept: accept };
   if (auth.mode === 'token') {
     if (!auth.token) throw new ApiError('缺少管理令牌，请重新运行 start.py 打开本机管理页。', 401);
     headers.Authorization = `Bearer ${auth.token}`;
   }
+  return headers;
+}
+
+async function send(
+  path: string,
+  { signal, query, accept }: RequestOptions & { query?: object; accept: string },
+): Promise<Response> {
   let response: Response;
   try {
     response = await fetch(buildUrl(path, query), {
       method: 'GET',
-      headers,
+      headers: authHeaders(accept),
       credentials: 'same-origin',
       cache: 'no-store',
       signal,
@@ -105,14 +138,32 @@ export async function request<T>(path: string, { signal, query }: RequestOptions
     if (signal?.aborted || isAbortError(error)) throw new DOMException('Aborted', 'AbortError');
     throw new ApiError('无法连接到管理后台，请确认管理服务仍在运行。', null);
   }
+  if (response.ok) return response;
   const payload: unknown = await response.json().catch(() => undefined);
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  if (!response.ok) throw new ApiError(describe(response.status, payload), response.status);
-  return payload as T;
+  throw new ApiError(describe(response.status, payload), response.status);
 }
 
 function segment(id: number | string): string {
   return encodeURIComponent(String(id));
+}
+
+/**
+ * Saves an attachment under its original name through the authenticated API.
+ * Shared by the table download icon and the preview drawer.
+ */
+export async function downloadAttachment(id: number | string, name: string, options?: RequestOptions): Promise<void> {
+  const blob = await requestBlob(`/attachments/${segment(id)}/download`, options);
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.rel = 'noopener';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // The download has started; give the browser a moment before the URL disappears.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const api = {
@@ -127,6 +178,13 @@ export const api = {
     request<Page<InboundRow>>('/inbound', { ...options, query }),
   imUsers: (query: PageQuery & ImUserFilter, options?: RequestOptions) =>
     request<Page<ImUserRow>>('/im-users', { ...options, query }),
+  attachments: (query: PageQuery & AttachmentFilter, options?: RequestOptions) =>
+    request<Page<AttachmentRow>>('/attachments', { ...options, query }),
+  attachmentText: (id: number | string, options?: RequestOptions) =>
+    requestText(`/attachments/${segment(id)}/preview`, options),
+  attachmentBlob: (id: number | string, options?: RequestOptions) =>
+    requestBlob(`/attachments/${segment(id)}/preview`, options),
+  downloadAttachment,
   bot: (id: string, options?: RequestOptions) => request<BotDetail>(`/bots/${segment(id)}`, options),
   replyStyle: (id: string, options?: RequestOptions) => request<ReplyStylePreview>(`/bots/${segment(id)}/reply-style`, options),
   reviewer: (id: string, options?: RequestOptions) => request<ReviewerDetail>(`/reviewers/${segment(id)}`, options),

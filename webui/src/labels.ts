@@ -1,4 +1,4 @@
-import type { Connection, Outcome } from './types';
+import type { AttachmentStatus, Connection, Outcome, PreviewKind } from './types';
 
 export interface TagSpec {
   text: string;
@@ -65,6 +65,27 @@ export const DELIVERY_KIND_LABELS: Record<string, string> = {
   accepted: '接收回执',
   reply: '回复',
   final: '结果通知',
+};
+
+export const ATTACHMENT_STATUS_TAGS: Record<AttachmentStatus, TagSpec> = {
+  pending: { text: '未投递', color: 'default', hint: '已登记，尚未发送到会话' },
+  sent: { text: '已投递', color: 'success', hint: '已发送到原会话' },
+  error: { text: '错误', color: 'error', hint: '点击查看实际原因' },
+};
+
+export const ATTACHMENT_STATUS_OPTIONS: Array<{ value: AttachmentStatus; label: string }> = [
+  { value: 'pending', label: '未投递' },
+  { value: 'sent', label: '已投递' },
+  { value: 'error', label: '错误' },
+];
+
+export const PREVIEW_KIND_LABELS: Record<PreviewKind, string> = {
+  image: '图片',
+  video: '视频',
+  audio: '音频',
+  markdown: 'Markdown',
+  text: '文本',
+  unsupported: '暂不支持预览',
 };
 
 export const REASON_LABELS: Record<string, string> = {
@@ -197,6 +218,12 @@ export const FIELD_LABELS: Record<string, string> = {
   chat_type: '会话类型',
   task_count: '任务数',
   last_activity: '最近活动',
+  // attachments
+  registered_at: '登记时间',
+  status: '投递状态',
+  detail: '原因',
+  chat_name: '会话名称',
+  preview_kind: '预览类型',
   // misc
   configured: '已配置',
   has_password: '管理密码',

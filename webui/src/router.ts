@@ -5,7 +5,7 @@
  */
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
-export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'inbound' | 'sessions' | 'im-users' | 'settings' | 'not-found';
+export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'inbound' | 'sessions' | 'im-users' | 'attachments' | 'settings' | 'not-found';
 
 export interface Route {
   name: RouteName;
@@ -21,6 +21,7 @@ const ROUTES: Record<string, RouteName> = {
   '/inbound': 'inbound',
   '/sessions': 'sessions',
   '/im-users': 'im-users',
+  '/attachments': 'attachments',
   '/settings': 'settings',
 };
 
@@ -32,6 +33,7 @@ const TITLES: Record<RouteName, string> = {
   inbound: '消息入站记录',
   sessions: '会话记录',
   'im-users': 'IM 用户',
+  attachments: '附件',
   settings: '系统设置',
   'not-found': '页面不存在',
 };
@@ -43,6 +45,7 @@ export const GROUP_OF: Record<string, string> = {
   '/inbound': 'bot',
   '/sessions': 'bot',
   '/im-users': 'bot',
+  '/attachments': 'bot',
 };
 
 export function normalizePath(pathname: string): string {

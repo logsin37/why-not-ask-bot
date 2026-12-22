@@ -85,7 +85,12 @@ def publish(directory: Path, body: str) -> dict:
         if existing is not None and existing[1] == body:
             return {"path": path.as_posix(), "relative": CONTEXT_FILE, "version": existing[0]}
     content = context_bytes(body, next_version(existing[0] if existing else None))
-    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".bridge-context-", suffix=".tmp")
+    _replace(path, content)
+    return {"path": path.as_posix(), "relative": CONTEXT_FILE, "version": parse(content)[0]}
+
+
+def _replace(path: Path, content: bytes) -> None:
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".bridge-context-", suffix=".tmp")
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(content)
@@ -99,4 +104,47 @@ def publish(directory: Path, body: str) -> dict:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or path.read_bytes() != content:
         raise ValueError(f"{CONTEXT_FILE} 发布后与本轮上下文不一致")
-    return {"path": path.as_posix(), "relative": CONTEXT_FILE, "version": parse(content)[0]}
+
+
+def upgrade(directory: Path, block: str, anchor: str, *legacy: str, section: str | None = None) -> bool:
+    """给已存在的上下文正文换成新的静态区块，其余正文不动，按同样方式换新版本并原子写入。
+
+    正文里已有 block 时不写。legacy 是已发布版本的旧块：正文里还有旧块时整块换成 block，旧块只应出现一次，
+    万一重复，第一处换成新块、其余删掉，不会留下两段。给了 section（区块的标题行）而正文里有这一节却
+    既不是新块也不是旧块时，把这一节整节换成 block。都没有时插在最后一次出现的 anchor（某一节的标题行）
+    之前，找不到 anchor 就接在正文末尾。文件不存在或不是本模板时不写；会话目录或上下文位置是符号链接时
+    明确失败。
+    """
+    if directory.resolve() != directory:
+        raise ValueError("会话工作目录包含符号链接")
+    path = context_path(directory)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{CONTEXT_FILE} 不是普通文件（可能是符号链接），拒绝覆盖")
+    existing = parse(path.read_bytes())
+    if existing is None or block in existing[1]:
+        return False
+    version, body = existing
+    updated = None
+    for old in legacy:
+        if old and old in body:
+            updated = body.replace(old, block, 1).replace(old, "")
+            break
+    if updated is None and section is not None:
+        start = body.rfind("\n" + section + "\n")
+        if start >= 0:
+            # 从标题行起到下一节标题之前是同一节；换掉整节，节后的空行由新块自带的空行补上。
+            start += 1
+            end = body.find("\n## ", start)
+            updated = body[:start] + block + (body[end + 1:] if end >= 0 else "")
+    if updated is None:
+        position = body.rfind(anchor)
+        if position >= 0:
+            updated = body[:position] + block + body[position:]
+        else:
+            updated = body.rstrip("\n") + "\n\n" + block.rstrip("\n") + "\n"
+    _replace(path, context_bytes(updated, next_version(version)))
+    return True

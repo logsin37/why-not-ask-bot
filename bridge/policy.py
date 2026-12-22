@@ -65,7 +65,8 @@ def identity_directories(account: Account) -> tuple[Path, ...]:
 def make_permissions(account: Account, decision: ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
                      app_home: Path = DEFAULT_HOME, config_file: Path | None = None,
-                     context_file: Path | None = None, reply_style_file: Path | None = None) -> list[dict]:
+                     context_file: Path | None = None, reply_style_file: Path | None = None,
+                     attach: str | None = None) -> list[dict]:
     rules = []
     context_paths = []
     style_paths = []
@@ -153,4 +154,9 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
     for path in identity_directories(account):
         for action in ("read", "edit", "apply_patch", "external_directory"):
             path_rules(action, path, "deny")
+    if attach is not None:
+        # 仅本任务的附件登记命令（bridge.attach）：shell 规则逐字匹配这一条命令，追加或拼接其他命令
+        # 都要另行授权。实测 OpenCode v2.6.6 执行 `python -I <工作区外启动器>` 不提出 external_directory
+        # 请求，所以不放行解释器目录或桥接私有目录；这里只放行命令本身。
+        add("shell", attach, "allow")
     return rules

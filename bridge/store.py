@@ -6,6 +6,8 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+from . import attachments
+from .attachments import AttachmentRejected
 from .domain import TASK_STATES, Account, InboundMessage, RoleBinding
 from .identity import ImProfile
 from .policy import ResourceDecision
@@ -91,6 +93,19 @@ CREATE TABLE IF NOT EXISTS im_users (
     name TEXT NOT NULL, alias TEXT, departments TEXT NOT NULL, position TEXT,
     verified_at REAL NOT NULL, refreshed_at REAL NOT NULL, PRIMARY KEY(account_id, sender_id)
 );
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+    name TEXT NOT NULL, path TEXT NOT NULL, registered_at REAL NOT NULL,
+    mime TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN
+        ('pending','uploading','sending','sent','failed','unconfirmed','cancelled')), detail TEXT,
+    media TEXT NOT NULL CHECK(media IN ('image','file')), size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, origin TEXT NOT NULL, origin_dev INTEGER NOT NULL, origin_ino INTEGER NOT NULL,
+    origin_mtime_ns INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
+    sent_at REAL, updated_at REAL NOT NULL, stop INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS attachments_version ON attachments(task_id, path, sha256);
+CREATE INDEX IF NOT EXISTS attachments_task ON attachments(task_id, registered_at, id);
+CREATE INDEX IF NOT EXISTS attachments_due ON attachments(status, due);
 """
 
 
@@ -105,6 +120,31 @@ def role_binding(grant_json: str) -> RoleBinding:
     return RoleBinding(role=None)
 
 
+# /任务、/结果 回复里附件各状态的名称； uploading 与 pending 同为待投递。
+ATTACHMENT_SUMMARY = {"sent": "已投递", "pending": "待投递", "uploading": "待投递", "sending": "发送中",
+                      "cancelled": "已取消", "failed": "发送失败", "unconfirmed": "发送未确认"}
+# attachments.status='cancelled' 时写入的 detail 常量。入站投影按“用户请求取消”区分真实的取消：
+# cancel、cancel_won 以及 unsent 模板是 /取消 的结果，其余三种是任务自身没有成功送达结果。
+ATTACHMENT_DETAIL = {
+    "cancel": "结果通知已取消，附件未投递",            # 任务已结束时 /取消：尚未开始的附件停下
+    "cancel_won": "任务执行先于取消结束，附件未投递，已取消",  # 执行中 /取消，但执行先于中断成功结束
+    "unsent": "已请求取消，{reason}，已取消",          # 发送中 /取消，最终帧明确没有发出
+    "task_cancelled": "任务已取消，附件未投递",
+    "task_failed": "任务执行失败，附件未投递",
+    "not_notified": "任务结果未通知，附件未投递",
+}
+
+
+def attachment_stop_text(stopped: int, sending: int) -> str:
+    """/取消 回复里关于附件的一句：确定停下的件数与仍在发送、保留实际结果的件数分开说明。"""
+    parts = []
+    if stopped:
+        parts.append(f"已停止发送剩余 {stopped} 个附件")
+    if sending:
+        parts.append(f"{sending} 个附件正在发送，保留实际结果")
+    return "，".join(parts) + "。" if parts else ""
+
+
 class Store:
     def __init__(self, path: Path):
         self.db = sqlite3.connect(path, timeout=2)
@@ -112,6 +152,10 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        # 附件表的取消标记：早期建表没有这一列，重复启动时补上。
+        if "stop" not in {row[1] for row in self.db.execute("PRAGMA table_info(attachments)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE attachments ADD COLUMN stop INTEGER NOT NULL DEFAULT 0")
 
     def close(self):
         self.db.close()
@@ -129,6 +173,17 @@ class Store:
                 self.db.execute("UPDATE tasks SET state='queued' WHERE state='running' AND submitted=0")
                 self.db.execute("DELETE FROM inbound_steps WHERE step='dispatch' AND status='running' AND inbox_seq IN (SELECT seq FROM tasks WHERE state='queued')")
                 self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq IN (SELECT seq FROM inbox WHERE processed=0)")
+                # 重启前留在传输中的附件：上传中断可以重试，最终帧可能已交给平台的不重发。
+                now = time.time()
+                self.db.execute("""
+                    UPDATE attachments SET status='pending', detail='服务重启时上传中断，等待重试', updated_at=?
+                    WHERE status='uploading'
+                """, (now,))
+                self.db.execute("""
+                    UPDATE attachments SET status='unconfirmed',
+                        detail='服务重启时发送中断，实际送达状态不明，未重发', updated_at=?
+                    WHERE status='sending'
+                """, (now,))
 
     def access_override(self, account_id: str, scope: str, external_id: str) -> RoleBinding | None:
         row = self.db.execute("""
@@ -471,6 +526,31 @@ class Store:
         with self.db:
             return self._cancel_task(seq, message, task)
 
+    def _cancel_attachments(self, task_id: str, detail: str) -> tuple[int, int]:
+        """任务已不再需要结果通知：尚未交给平台的附件不再发送。返回 (本次改为已取消的件数, 仍在发送的件数)。
+
+        正在上传的那一件直接记为已取消；已进入发送的那一件不能撤回，只打上取消标记，最终帧确定没有
+        发出时按已取消收尾而不是重试。
+        """
+        now = time.time()
+        cancelled = self.db.execute("""
+            UPDATE attachments SET status='cancelled', detail=?, updated_at=?, stop=0
+            WHERE task_id=? AND status IN ('pending','uploading')
+        """, (detail, now, task_id)).rowcount
+        sending = self.db.execute("UPDATE attachments SET stop=1, updated_at=? WHERE task_id=? AND status='sending'",
+                                  (now, task_id)).rowcount
+        return cancelled, sending
+
+    def attachment_summary(self, task_id: str) -> str:
+        """/任务、/结果 回复里在册附件的简短统计：按状态分组，只列非零的组；没有附件时返回空串。"""
+        counts = {label: 0 for label in ATTACHMENT_SUMMARY.values()}
+        for row in self.db.execute("SELECT status, COUNT(*) AS total FROM attachments WHERE task_id=? GROUP BY status",
+                                   (task_id,)):
+            counts[ATTACHMENT_SUMMARY.get(row["status"], row["status"])] = (
+                counts.get(ATTACHMENT_SUMMARY.get(row["status"], row["status"]), 0) + row["total"])
+        parts = [f"{label} {count}" for label, count in counts.items() if count]
+        return f"附件 {sum(counts.values())} 件：" + "，".join(parts) + "。" if parts else ""
+
     def _cancel_task(self, seq: int, message: InboundMessage, task) -> bool:
         state, submitted = self.db.execute("SELECT state,submitted FROM tasks WHERE id=?", (task["id"],)).fetchone()
         if state == "queued":
@@ -485,6 +565,8 @@ class Store:
             response = f"{task['id']} {TASK_STATES[state]}。"
             if state != "cancelling":
                 response += self._cancel_delivery(task["seq"], "final")
+                stopped, sending = self._cancel_attachments(task["id"], ATTACHMENT_DETAIL["cancel"])
+                response += attachment_stop_text(stopped, sending)
         self.db.execute("UPDATE inbox SET processed=1, reason='cancel' WHERE seq=?", (seq,))
         self._outbox(seq, "reply", response, message.reply_ref)
         return state == "running" and not submitted
@@ -492,6 +574,7 @@ class Store:
     def finish(self, task, state: str, status_text: str, *, result: str | None = None, detail: str | None = None,
                notify: bool = True, dispatch_rejection: str | None = None):
         with self.db:
+            before = self.db.execute("SELECT state FROM tasks WHERE id=?", (task["id"],)).fetchone()["state"]
             self.db.execute("UPDATE tasks SET state=?, result=?, detail=? WHERE id=?", (state, result, detail, task["id"]))
             if dispatch_rejection:
                 status = "cancelled" if state == "cancelled" else "rejected"
@@ -500,6 +583,15 @@ class Store:
                 self._inbound_step(task["seq"], "reply", "rejected", "access_denied")
             if state in {"succeeded", "failed", "cancelled"}:
                 self.db.execute("DELETE FROM inbox_images WHERE inbox_seq=?", (task["seq"],))
+            # 附件只在任务成功、结果会通知且没有人请求取消时等待投递；其余情形在同一个事务里标记为不再发送。
+            # 执行先于中断结束时任务仍记成功并回传文本，但已请求取消的附件不会因此恢复。
+            if state == "succeeded" and not notify:
+                self._cancel_attachments(task["id"], ATTACHMENT_DETAIL["not_notified"])
+            elif state == "succeeded" and before == "cancelling":
+                self._cancel_attachments(task["id"], ATTACHMENT_DETAIL["cancel_won"])
+            elif state in {"failed", "cancelled"}:
+                self._cancel_attachments(task["id"], ATTACHMENT_DETAIL["task_cancelled" if state == "cancelled"
+                                                                     else "task_failed"])
             if notify:
                 exists = self.db.execute("SELECT 1 FROM outbox WHERE inbox_seq=? AND kind='final'", (task["seq"],)).fetchone()
                 if not exists:
@@ -533,3 +625,118 @@ class Store:
     def delivery_status(self, task_id: str) -> str | None:
         row = self.db.execute("SELECT status FROM outbox WHERE task_id=? AND kind='final'", (task_id,)).fetchone()
         return row["status"] if row else None
+
+    # ------------------------------------------------------------------ 附件 ----
+    def register_attachment(self, task_id: str, columns: dict) -> tuple[str, bool]:
+        """登记与任务完成、取消在同一写边界：只有仍在执行且已提交给 OpenCode 的任务能登记。
+
+        已提交以 mark_submitted 为准：OpenCode 不等客户端回执就开始执行，此后任务尚未结束时登记都有效。
+        同一任务、同一路径、同一内容重复登记是幂等的：返回 (已有附件 ID, False)，登记时间不刷新。
+        同一路径已是另一内容时拒绝，避免向用户发送同名的新旧两个版本。不满足时抛 AttachmentRejected。
+        """
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            task = self.db.execute("SELECT state, submitted FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if task is None or task["state"] != "running" or not task["submitted"]:
+                raise AttachmentRejected("任务已结束、正在取消或尚未开始执行，不能登记附件")
+            existing = self.db.execute("SELECT id, size, sha256 FROM attachments WHERE task_id=? AND path=?",
+                                       (task_id, columns["path"])).fetchone()
+            if existing is not None:
+                if (existing["sha256"], existing["size"]) == (columns["sha256"], columns["size"]):
+                    return existing["id"], False
+                raise AttachmentRejected(f"{columns['name']} 此前已登记了另一个版本（{existing['id']}）。"
+                                         "同一任务内每个路径只登记一个版本；要发送修改后的内容，请另存为其他文件名再登记。")
+            count = self.db.execute("SELECT COUNT(*) FROM attachments WHERE task_id=?", (task_id,)).fetchone()[0]
+            if count >= attachments.MAX_PER_TASK:
+                raise AttachmentRejected(f"每个任务最多登记 {attachments.MAX_PER_TASK} 个附件")
+            self.db.execute("""
+                INSERT INTO attachments(id,task_id,name,path,registered_at,mime,media,size,sha256,origin,
+                    origin_dev,origin_ino,origin_mtime_ns,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (columns["id"], task_id, columns["name"], columns["path"], time.time(), columns["mime"],
+                  columns["media"], columns["size"], columns["sha256"], columns["origin"], columns["origin_dev"],
+                  columns["origin_ino"], columns["origin_mtime_ns"], time.time()))
+            return columns["id"], True
+
+    def next_attachment(self, account_id: str, now: float | None = None):
+        """下一件可以投递的附件：任务已成功，最终文本已发出、被拒绝或未确认，这一件待投递且已到重试时间。"""
+        return self.db.execute("""
+            SELECT x.*, i.account_id, i.chat_type, i.chat_id, i.payload, o.status AS final_status
+            FROM attachments x
+            JOIN tasks t ON t.id = x.task_id
+            JOIN inbox i ON i.seq = t.seq
+            JOIN outbox o ON o.inbox_seq = t.seq AND o.kind = 'final'
+            WHERE i.account_id=? AND x.status='pending' AND x.due<=? AND t.state='succeeded'
+              AND o.status IN ('sent','failed','unconfirmed')
+            ORDER BY x.registered_at, x.id LIMIT 1
+        """, (account_id, time.time() if now is None else now)).fetchone()
+
+    def attachment_enter(self, attachment_id: str, status: str, *, expected: str) -> bool:
+        """附件状态的条件迁移，只在当前状态等于 expected 时生效；开始一次尝试时计入 attempts 并清掉取消标记。"""
+        with self.db:
+            row = self.db.execute("""
+                UPDATE attachments SET status=?, updated_at=?,
+                    attempts=attempts+?, stop=CASE WHEN ?='uploading' THEN 0 ELSE stop END
+                WHERE id=? AND status=?
+            """, (status, time.time(), int(status == "uploading"), status, attachment_id, expected))
+        return bool(row.rowcount)
+
+    def attachment_result(self, attachment_id: str, status: str, *, detail: str | None = None, delay: float = 0,
+                          expected: str | None = None) -> bool:
+        """记录这一件附件本次尝试的实际结果并清掉取消标记。
+
+        给出 expected 时只在状态仍是 expected 时生效：尝试期间被取消的附件不会被改回待投递或错误。
+        """
+        with self.db:
+            row = self.db.execute(f"""
+                UPDATE attachments SET status=?, detail=?, due=?, sent_at=?, updated_at=?, stop=0
+                WHERE id=?{' AND status=?' if expected else ''}
+            """, (status, detail, time.time() + delay, time.time() if status == "sent" else None,
+                  time.time(), attachment_id, *([expected] if expected else [])))
+        return bool(row.rowcount)
+
+    def attachment_unsent(self, attachment_id: str, *, detail: str, delay: float = 0,
+                          exhausted: str | None = None) -> str:
+        """最终帧确定没有发出，只对仍在发送中的那一行生效，返回写入的状态。
+
+        发送期间被请求取消的记为已取消，detail 带“已取消”，供入站投影识别真实的取消；
+        否则回到待投递并在 delay 秒后重试，重试次数用尽时按 exhausted 记为错误。
+        """
+        now = time.time()
+        with self.db:
+            row = self.db.execute("""
+                UPDATE attachments SET status='cancelled', detail=?, updated_at=?, stop=0
+                WHERE id=? AND status='sending' AND stop=1 RETURNING status
+            """, (ATTACHMENT_DETAIL["unsent"].format(reason=detail), now, attachment_id)).fetchone()
+            if row is None:
+                row = self.db.execute("""
+                    UPDATE attachments SET status=?, detail=?, due=?, updated_at=?, stop=0
+                    WHERE id=? AND status='sending' RETURNING status
+                """, ("failed" if exhausted else "pending", exhausted or detail, now + delay, now,
+                      attachment_id)).fetchone()
+        return row["status"] if row else ""
+
+    def expired_attachments(self, before: float):
+        """登记时间不晚于 before 的附件，即登记已满保留时长；不含仍在传输中的。按登记先后。"""
+        return self.db.execute("""
+            SELECT * FROM attachments WHERE registered_at<=? AND status NOT IN ('uploading','sending')
+            ORDER BY registered_at, id
+        """, (before,)).fetchall()
+
+    def attachment_ids(self) -> set[str]:
+        return {row[0] for row in self.db.execute("SELECT id FROM attachments")}
+
+    def attachment_note(self, attachment_id: str, detail: str) -> None:
+        with self.db:
+            self.db.execute("UPDATE attachments SET detail=?, updated_at=? WHERE id=?",
+                            (detail[:500], time.time(), attachment_id))
+
+    def delete_attachment(self, attachment_id: str) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+
+    def registered_workspaces(self):
+        """已登记会话的工作目录（没派发过的会话没有记录），只用于升级这些会话自己的上下文文件。"""
+        return self.db.execute("""
+            SELECT c.account_id, c.chat_key, w.directory FROM chats c
+            LEFT JOIN session_workspaces w ON w.session_id=c.session_id ORDER BY c.session_id
+        """).fetchall()

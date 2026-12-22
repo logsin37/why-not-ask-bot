@@ -5,6 +5,7 @@ from datetime import datetime, time, timedelta
 import pytest
 
 from bridge.admin_records import Records
+from bridge.domain import InboundMessage
 from bridge.store import Store
 
 REVIEW_KEYS = {"id", "started", "channel", "account_id", "model", "outcome",
@@ -85,6 +86,19 @@ def add_delivery(store, seq, inbox_seq, kind, task_id, status):
         INSERT INTO outbox(seq,inbox_seq,kind,task_id,text,reply_ref,status)
         VALUES (?,?,?,?,?,?,?)
     """, (seq, inbox_seq, kind, task_id, "outbox body", "reply-ref", status))
+
+
+def add_attachment(store, task_id, attachment_id, *, status, detail=None, stop=0):
+    store.db.execute("""
+        INSERT INTO attachments(id,task_id,name,path,registered_at,mime,status,detail,media,size,sha256,origin,
+                                origin_dev,origin_ino,origin_mtime_ns,updated_at,stop)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (attachment_id, task_id, f"{attachment_id}.png", f"out/{attachment_id}.png", 10, "image/png", status, detail,
+          "image", 8, "sha", "ORIGIN_SECRET", 1, 2, 3, 10, stop))
+
+
+def accept_inbox(store, *seqs):
+    store.db.executemany("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=?", [(seq,) for seq in seqs])
 
 
 def all_keys(value):
@@ -321,6 +335,106 @@ def test_inbound_filters_cancellation_at_intake_execution_and_delivery(seeded_st
     assert delivery["seq"] == 3 and steps["harness"] == "success" and steps["reply"] == "cancelled"
     assert [row["seq"] for row in records.inbound(1, 10, status="cancelling")["items"]] == [4, 2]
     assert records.inbound(1, 10, status="rejected")["total"] == 0
+
+
+def test_inbound_shows_user_cancelled_attachments_after_text_sent_and_keeps_harness_success(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    add_chat(store, "alpha", "single", "chat", "ses-alpha")
+    command = InboundMessage("alpha", "cancel-command", "single", "chat", "sender", "/取消")
+    for seq in range(1, 9):
+        add_task(store, seq, f"task-{seq}", account_id="alpha", chat_type="single", chat_id="chat",
+                 session_id="ses-alpha", received=10 + seq)
+        store.inbound_step(seq, "dispatch", "success")
+        add_attachment(store, f"task-{seq}", f"a-{seq}", status="pending")
+        add_message(store, 100 + seq, "alpha", 500 + seq)  # /取消 命令自己的入站行
+    accept_inbox(store, *range(1, 9))
+
+    def task(seq):
+        return store.db.execute("SELECT * FROM tasks WHERE id=?", (f"task-{seq}",)).fetchone()
+
+    def sent(seq):
+        store.db.execute("UPDATE outbox SET status='sent' WHERE task_id=? AND kind='final'", (f"task-{seq}",))
+
+    # 以下 detail 全部由 store 的真实路径写入：正文已送达后 /取消（1、8），执行期间 /取消 但执行先成功结束（2），
+    # 发送中只打取消标记（3），最终帧确定没发出（7），任务失败（4），结果未通知即授权失效（5），
+    # 正文通知本身被取消（6，v0.4.7 语义）。
+    for seq in (1, 2, 3, 6, 7, 8):
+        store.finish(task(seq), "succeeded", "结果正文")
+        if seq != 6:
+            sent(seq)
+    store.cancel(101, command, task(1))
+    store.db.execute("UPDATE tasks SET state='cancelling' WHERE id='task-2'")
+    store.finish(task(2), "succeeded", "结果正文")
+    sent(2)
+    store.db.execute("UPDATE attachments SET status='sending', stop=1 WHERE id IN ('a-3', 'a-7')")
+    store.attachment_unsent("a-7", detail="未发出")
+    store.finish(task(4), "failed", "执行失败")
+    sent(4)
+    store.finish(task(5), "succeeded", "结果正文", notify=False)
+    store.cancel(106, command, task(6))
+    store.cancel(108, command, task(8))
+    # 清理过期副本只在 detail 后追加说明（service.cleanup 的写法），取消状态不能因此丢失。
+    row = store.db.execute("SELECT * FROM attachments WHERE id='a-8'").fetchone()
+    store.attachment_note("a-8", (f"{row['detail']}；" if row["detail"] else "") + "等待清理：删除失败（OSError）")
+    store.db.commit()
+
+    details = {row["id"]: (row["status"], row["detail"]) for row in store.db.execute("SELECT * FROM attachments")}
+    assert all(details[f"a-{seq}"][0] == "cancelled" and "已取消" in details[f"a-{seq}"][1] for seq in (1, 2, 7, 8))
+    assert details["a-8"][1].endswith("；等待清理：删除失败（OSError）") and details["a-8"][1] != details["a-1"][1]
+    assert "已取消" not in details["a-4"][1] and "已取消" not in details["a-5"][1]
+
+    records = Records(path)
+    items = {item["seq"]: item for item in records.inbound(1, 20)["items"]}
+
+    def steps(seq):
+        return {step["key"]: (step["status"], step["detail"]) for step in items[seq]["steps"]}
+
+    def listed(status):
+        return [item["seq"] for item in records.inbound(1, 20, status=status)["items"] if item["seq"] < 100]
+
+    for seq in (1, 2, 7, 8):
+        assert items[seq]["status"] == "cancelled", seq
+        assert steps(seq)["harness"] == ("success", None) and steps(seq)["dispatch"] == ("success", None)
+        assert steps(seq)["reply"] == ("cancelled", "结果正文已送达；附件投递已取消。")
+        assert "cancel" not in steps(seq)
+    assert steps(1) == {"identity": ("success", None), "review": ("success", None), "harness": ("success", None),
+                        "dispatch": ("success", None), "reply": ("cancelled", "结果正文已送达；附件投递已取消。")}
+    # 正在发送的那一件只打了取消标记：取消中，正文回执仍如实说明。
+    assert items[3]["status"] == "cancelling" and steps(3)["harness"] == ("success", None)
+    assert steps(3)["reply"] == ("cancelling", "结果正文已送达；附件投递中，已请求取消。")
+    assert items[4]["status"] == "error" and items[5]["status"] == "rejected"
+    assert items[6]["status"] == "cancelled" and steps(6)["harness"] == ("success", None)
+    assert steps(6)["reply"] == ("cancelled", "待发送的通知已取消，附件投递已取消。")
+    assert listed("cancelled") == [8, 7, 6, 2, 1]
+    assert listed("cancelling") == [3]
+    assert listed("error") == [4] and listed("rejected") == [5]
+    assert "attachment_stop" not in items[1] and "ORIGIN_SECRET" not in json.dumps(items[1])
+
+
+def test_inbound_views_fall_back_when_attachments_table_is_missing(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    add_chat(store, "alpha", "single", "chat", "ses-alpha")
+    add_task(store, 1, "task-1", account_id="alpha", chat_type="single", chat_id="chat", session_id="ses-alpha", received=10)
+    add_task(store, 2, "task-2", account_id="alpha", chat_type="single", chat_id="chat", session_id="ses-alpha", received=20,
+             state="cancelled")
+    add_delivery(store, 1, 1, "final", "task-1", "sent")
+    accept_inbox(store, 1, 2)
+    store.db.execute("DROP TABLE attachments")  # v0.4.7 及更早的状态库
+    store.db.commit()
+
+    records = Records(path)
+    page = records.inbound(1, 10)
+    assert page["total"] == 2
+    done, cancelled = page["items"][1], page["items"][0]
+    assert (done["seq"], done["status"]) == (1, "completed")
+    assert {step["key"]: step["status"] for step in done["steps"]} == {
+        "identity": "success", "review": "success", "harness": "success", "dispatch": "success", "reply": "success"}
+    assert (cancelled["seq"], cancelled["status"]) == (2, "cancelled")
+    assert [item["seq"] for item in records.inbound(1, 10, status="completed")["items"]] == [1]
+    assert [item["seq"] for item in records.inbound(1, 10, status="cancelled")["items"]] == [2]
+    assert records.inbound(1, 10, status="cancelling")["total"] == 0
 
 
 def test_overview_counts_seven_local_days_and_lists_review_errors(seeded_store):

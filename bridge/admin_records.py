@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
+from . import admin_attachments
 from .inbound_records import INBOUND_SELECT, InboundFlow
 from .service import session_workspace
 
@@ -172,6 +173,13 @@ class Records:
         return connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
         ).fetchone() is not None
+
+    def _has_attachments(self, connection):
+        """状态库尚未迁移到附件表（或列不齐）时，附件视图为空而不是报错。"""
+        if not self._has_table(connection, "attachments"):
+            return False
+        names = {row["name"] for row in connection.execute("PRAGMA table_info(attachments)")}
+        return {"id", "task_id", "name", "path", "registered_at", "mime", "status", "detail", "media", "size"} <= names
 
     def _review_where(self, channel, account_id, outcome, model):
         clauses, args = [], []
@@ -362,6 +370,8 @@ class Records:
                 "delivery_diagnostics": "NULL AS outbox_seq, NULL AS detail",
                 "review_calls": "NULL AS id, NULL AS inbox_seq, NULL AS outcome, NULL AS reason_code, "
                                 "NULL AS http_status, NULL AS finish_reason",
+                # 入站状态会看本任务附件是否被 /取消 停下；v0.4.7 及更早的状态库没有附件表。
+                "attachments": "NULL AS task_id, NULL AS status, NULL AS detail, NULL AS stop",
             }
             ctes = [f"{table} AS (SELECT {empty} WHERE 0)" for table, empty in logs.items()
                     if not self._has_table(connection, table)]
@@ -393,6 +403,29 @@ class Records:
                 (*args, page_size, offset),
             ).fetchall()
         return _page([self._im_user_row(row) for row in rows], total, page, page_size)
+
+    def attachments(self, page, page_size, *, channel=None, account_id=None, status=None, chat_type=None, accounts=()):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None or not self._has_attachments(connection):
+                return _page([], 0, page, page_size)
+            rows, total = admin_attachments.attachment_rows(
+                connection, page_size, offset, channel=channel, account_id=account_id, status=status, chat_type=chat_type)
+            items = [admin_attachments.attachment_item(row) for row in rows]
+            self._session_names(connection, items, accounts)
+        return _page(items, total, page, page_size)
+
+    def attachment(self, attachment_id: str, *, accounts=()):
+        """单个附件的 API 行，以及 open_staged 需要的最小登记列；不存在时返回 None。"""
+        with self._read() as connection:
+            if connection is None or not self._has_attachments(connection):
+                return None
+            row = admin_attachments.attachment_row(connection, attachment_id)
+            if row is None:
+                return None
+            item = admin_attachments.attachment_item(row)
+            self._session_names(connection, [item], accounts)
+        return item, admin_attachments.attachment_source(row)
 
     def session(self, session_id, page, page_size, *, data_root: Path | None = None, accounts=()):
         page, page_size, offset = _bounds(page, page_size)

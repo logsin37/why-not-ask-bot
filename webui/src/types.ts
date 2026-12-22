@@ -209,3 +209,43 @@ export interface ImUserFilter {
   /** Substring of the name or alias. */
   q?: string;
 }
+
+/** Bot → 附件的投递状态；后端已把原始状态收敛为这三种。 */
+export type AttachmentStatus = 'pending' | 'sent' | 'error';
+
+/** How the admin console can show an attachment. HTML, SVG and code are plain source text. */
+export type PreviewKind = 'image' | 'video' | 'audio' | 'markdown' | 'text' | 'unsupported';
+
+export interface AttachmentRow {
+  id: string | number;
+  task_id: string | null;
+  /** Original file name; used as the download name. */
+  name: string;
+  /** Session-relative logical path as registered by the bridge; shown only, never opened. */
+  path: string;
+  /** MIME type detected by the bridge at registration. */
+  mime: string;
+  /** Size in bytes as registered. */
+  size: number;
+  /** Unix seconds. */
+  registered_at: number | null;
+  status: AttachmentStatus;
+  /** Actual failure reason; only meaningful for `error`. */
+  detail: string | null;
+  /** Bridge chat key of the session. */
+  chat_key: string | null;
+  session_id: string | null;
+  channel: string | null;
+  account_id: string;
+  chat_type: string;
+  chat_name: string | null;
+  chat_id: string;
+  preview_kind: PreviewKind;
+}
+
+export interface AttachmentFilter {
+  channel?: string;
+  account_id?: string;
+  status?: string;
+  chat_type?: string;
+}

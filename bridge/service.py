@@ -8,15 +8,18 @@ import sqlite3
 import stat
 import time
 from dataclasses import replace
+from datetime import datetime, time as datetime_time, timedelta
 from pathlib import Path
 
+from . import attachments
+from .attach import AttachmentServer
 from .config import Config
 from .domain import TASK_STATES, DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
 from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
 from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
-from .scope import CONTEXT_FILE, context_path, modified_at, publish
+from .scope import CONTEXT_FILE, context_path, modified_at, publish, upgrade
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -171,9 +174,55 @@ def fenced(body: str) -> str:
     return f"{mark}markdown\n{body.rstrip(chr(10))}\n{mark}"
 
 
+# v0.4.8 已发布版本写出的附件一节，逐字保留（与部署包 dist/why-not-ask-bot-v0.4.8.zip 的 bridge/service.py 一致）。
+# 存量 bridge-context.md 里是这一段，升级时整段换成新版，不会再插一段。
+LEGACY_ATTACHMENT_SECTION = (
+    "## 附件",
+    "- 需要把文件发给用户时：先把文件写进本任务产物目录 tasks/<任务编号>/artifacts/，把待登记的相对路径写进 "
+    "tasks/<任务编号>/tmp/attachments.json（JSON 字符串数组），再执行本轮 [Bridge] 的 attach 命令。"
+    "该命令不带参数，每轮不同，只在本任务执行期间有效。",
+    "- 只能登记本任务 artifacts 内的普通文件；会话目录、其他任务和外部路径都不能登记，图片按真实格式校验。"
+    "单个图片不超过 10MB，其他文件不超过 20MB，每个任务最多登记 10 个。",
+    "- 登记时冻结文件内容，任务成功结束后在回复之后按登记顺序发给用户；任务取消或失败时不发送。"
+    "不需要发给用户的文件不要登记。",
+)
+LEGACY_ATTACHMENT_BLOCK = "\n".join(LEGACY_ATTACHMENT_SECTION) + "\n\n"
+ATTACHMENT_UNAVAILABLE = ("- 本机未启用附件登记：解释器或应用 home 的路径无法生成逐字放行的命令。"
+                          "不要向用户发送文件，需要时在回复里说明文件所在的路径。")
+ATTACHMENT_HEADING = "## 附件"
+ATTACHMENT_ANCHOR = "## 消息约定"
+MAX_ATTACHMENT_ATTEMPTS = 8
+
+
+def attachment_section(attach: str | None) -> tuple[str, ...]:
+    """上下文的附件一节。attach 是带 <任务编号> 占位符的命令模板；为 None 时明示本机不能登记。
+
+    模板只由解释器和应用 home 决定，同一台机器上每个会话、每一轮都相同，上下文版本不会因它变化。
+    把占位符换成本轮任务编号，得到的命令与下发给 OpenCode 的那条逐字规则完全相同；票据不写在这里。
+    """
+    if attach is None:
+        return ("## 附件", ATTACHMENT_UNAVAILABLE, *LEGACY_ATTACHMENT_SECTION[2:])
+    return ("## 附件",
+            "- 需要把文件发给用户时：先把文件写进本任务产物目录 tasks/<任务编号>/artifacts/，把待登记的相对路径写进 "
+            "tasks/<任务编号>/tmp/attachments.json（JSON 字符串数组），再执行本节末尾的本轮 attach 命令。"
+            "命令不带参数，把模板里的 <任务编号> 换成本轮 [Bridge] 的任务编号后原样执行；它只在本任务执行期间有效，"
+            "不要使用历史消息里的命令。",
+            *LEGACY_ATTACHMENT_SECTION[2:],
+            "", "本轮 attach 命令模板（整行原样执行，只把 <任务编号> 换成本轮 [Bridge] 的任务编号）：",
+            "", "```", attach, "```")
+
+
+def attachment_block(attach: str | None) -> str:
+    """附件一节在上下文正文里的文本，末尾带一个空行，与 session_context 拼出的内容逐字一致。"""
+    return "\n".join(attachment_section(attach)) + "\n\n"
+
+
 def session_context(*, chat_type: str, group_name: str | None, reason_code: str, resources: dict,
-                    reply_style: str | None) -> str:
-    """会话低频上下文的 Markdown 正文（不含模板首行和版本行）：同一输入始终生成相同文本。"""
+                    reply_style: str | None, attach: str | None = None) -> str:
+    """会话低频上下文的 Markdown 正文（不含模板首行和版本行）：同一输入始终生成相同文本。
+
+    attach 是附件命令模板（见 attachment_section），同一台机器上恒定，不随轮次变化。
+    """
     lines = ["", "由桥接器维护的会话约定。每轮消息只引用本文件的相对路径和版本，版本相同即可复用已读内容。", "",
              "## 会话"]
     if chat_type == "group":
@@ -201,7 +250,7 @@ def session_context(*, chat_type: str, group_name: str | None, reason_code: str,
     lines += ["", "## 任务目录",
               "- 每个任务的产物目录 tasks/<任务编号>/artifacts/，临时目录 tasks/<任务编号>/tmp/，均相对会话目录；"
               "续接父任务时，父任务目录为 tasks/<父任务编号>/。",
-              "", "## 消息约定",
+              "", *attachment_section(attach), "", "## 消息约定",
               "- 每轮消息的 [Bridge] 区块给出本轮的上下文引用、任务编号、发言人、sender_id 和可选的 parent_task、"
               "images、quote；[User] 区块是用户本轮的委托原文。",
               "- images 行是随本条消息附上的用户图片数量：结合原文阅读图片，回复不要转录图片中的凭据或私密信息。",
@@ -212,7 +261,10 @@ def session_context(*, chat_type: str, group_name: str | None, reason_code: str,
 
 
 def bridge_context(task, message: InboundMessage, context: dict, *, sender: str, images: int) -> str:
-    """本轮提交给 OpenCode 的完整消息：[Bridge] 短区块只引用上下文，[User] 区块是用户原话。"""
+    """本轮提交给 OpenCode 的完整消息：[Bridge] 短区块只引用上下文，[User] 区块是用户原话。
+
+    附件登记命令不在这里：它写在 bridge-context.md 的附件一节，模型把模板里的任务编号换成本轮的 task。
+    """
     lines = ["[Bridge]",
              f"context: ./{context['relative']} (v:{context['version']})",
              f"task: {task['id']}",
@@ -263,6 +315,18 @@ class Bridge:
         self.interrupting: set[str] = set()
         self.recover_after: dict[str, float] = {}
         self.identities: dict[tuple[str, str, str], WeComCLI] = {}
+        # 附件登记入口：随 run() 启动；没有启动时任务照常执行，只是不提供附件登记。
+        self.attach = AttachmentServer(config.home, store, self.task_artifacts)
+
+    def task_artifacts(self, task_id: str) -> Path:
+        task = self.store.db.execute("SELECT account_id, chat_type, chat_id FROM tasks WHERE id=?",
+                                     (task_id,)).fetchone()
+        chat = self.store.chat((task["account_id"], task["chat_type"], task["chat_id"]))
+        return session_workspace(self.root, task["account_id"], chat["chat_key"]) / "tasks" / task_id / "artifacts"
+
+    def attach_manifest(self, task_id: str) -> Path:
+        """本任务的附件清单：Agent 把待登记的相对路径写在这里。"""
+        return self.task_artifacts(task_id).parent / "tmp" / "attachments.json"
 
     def registered(self, account, message: InboundMessage) -> bool:
         """未配置 wecom_identity 的账号沿用旧行为，不设登记门禁。"""
@@ -434,6 +498,7 @@ class Bridge:
                 text = f"{parent['id']} {TASK_STATES[parent['state']]}。"
                 if delivery:
                     text += f"结果通知{delivery}。"
+                text += self.store.attachment_summary(parent["id"])  # 在册附件的简短统计；没有附件时为空
                 if parent["result"]:
                     text += "\n" + parent["result"]
                 self.store.close_inbox(seq, "query", text, message.reply_ref, parent["id"])
@@ -606,9 +671,13 @@ class Bridge:
         forbidden = ((self.config.source_path,) if self.config.source_path is not None else ()) + tuple(
             path for other in self.config.accounts for path in identity_directories(other))
         reply_style = await asyncio.to_thread(reply_style_body, style_path, forbidden)
+        # 本任务的附件登记命令：生成启动器与票据。会话规则逐字放行这一条命令；上下文只写与它只差任务编号的
+        # 命令模板，具体命令和票据都不进每轮消息。
+        attach_command = self.attach.issue(task_id, self.attach_manifest(task_id))
         permissions = make_permissions(account, decision, directory, artifacts, temporary,
                                        data_root=self.root, app_home=self.config.home, config_file=self.config.source_path,
-                                       context_file=context_path(directory), reply_style_file=Path(style_path) if style_path else None)
+                                       context_file=context_path(directory), reply_style_file=Path(style_path) if style_path else None,
+                                       attach=attach_command)
         images = self.store.image_files(task["seq"]) if message.has_images else []
         if message.has_images and not images:
             self.store.finish(task, "failed", f"{task_id} {IMAGE_READ_ERROR}", detail=IMAGE_READ_ERROR)
@@ -631,7 +700,7 @@ class Bridge:
         # 会话已空闲、范围刚复核通过：此刻发布上下文，提交前核对它与本轮获准范围一致。
         context = publish(directory, session_context(
             chat_type=message.chat_type, group_name=self.group_name(account, message), reason_code=decision.reason_code,
-            resources=resources, reply_style=reply_style))
+            resources=resources, reply_style=reply_style, attach=self.attach.command_template()))
         text = bridge_context(task, message, context, sender=self.speaker(account, message), images=len(images))
         # 图片以完整 base64 data URI 随请求提交，由 OpenCode 保存为内联附件，不落盘。
         files = image_attachments(images) if images else None
@@ -668,6 +737,9 @@ class Bridge:
         task_id = task["id"]
         try:
             if recovering:
+                # 重启后内存里的票据已不在：为恢复中的任务按同一路径重新签发，OpenCode 会话里原有的那条
+                # 逐字规则仍然匹配；是否接受登记仍由状态库里的任务状态决定。
+                self.attach.issue(task_id, self.attach_manifest(task_id))
                 await self.collect(account, task, recovering=True)
             else:
                 self.preparing[task_id] = asyncio.current_task()
@@ -705,6 +777,7 @@ class Bridge:
             self.store.finish(task, "failed", f"{task_id} 执行失败。", detail=type(error).__name__,
                               notify=admitted(account, InboundMessage(**json.loads(task["payload"])), self.store))
         finally:
+            self.attach.revoke(task_id)  # 任务结束：本轮票据立即失效
             self.preparing.pop(task_id, None)
             if self.store.state(task_id) not in {"uncertain", "cancelling"}:
                 self.recover_after.pop(task_id, None)
@@ -769,7 +842,7 @@ class Bridge:
             return False
         row = self.store.next_delivery(account.id)
         if row is None:
-            return False
+            return await self.deliver_attachment(account, channel)
         seq = row["seq"]
         message = InboundMessage(**json.loads(row["payload"]))
         if not admitted(account, message, self.store):
@@ -801,23 +874,204 @@ class Bridge:
             self.store.delivery(seq, "sent")
         return True
 
+    def attachment_retry(self, row, reason: str, *, expected: str) -> None:
+        """确定没有发出、可以重试的失败：指数退避，次数用尽后记为错误。只在状态仍是 expected 时写入。"""
+        attempts = row["attempts"] + 1
+        if attempts >= MAX_ATTACHMENT_ATTEMPTS:
+            self.store.attachment_result(row["id"], "failed", detail=f"{reason}，已尝试 {attempts} 次，停止重试",
+                                         expected=expected)
+            log.warning("attachment failed task=%s attachment=%s reason=%s attempts=%d",
+                        row["task_id"], row["id"], reason, attempts)
+        else:
+            delay = min(300, 15 * 2 ** min(attempts, 5))
+            self.store.attachment_result(row["id"], "pending", detail=reason, delay=delay, expected=expected)
+            log.info("attachment deferred task=%s attachment=%s reason=%s delay=%.0fs",
+                     row["task_id"], row["id"], reason, delay)
+
+    def attachment_unsent(self, row, reason: str) -> None:
+        """最终帧确定没有发出：发送期间被请求取消的记为已取消，否则退避后重试；次数用尽记为错误。"""
+        attempts = row["attempts"] + 1
+        exhausted = f"{reason}，已尝试 {attempts} 次，停止重试" if attempts >= MAX_ATTACHMENT_ATTEMPTS else None
+        status = self.store.attachment_unsent(row["id"], detail=reason, delay=min(300, 15 * 2 ** min(attempts, 5)),
+                                              exhausted=exhausted)
+        log.info("attachment unsent task=%s attachment=%s next=%s", row["task_id"], row["id"], status)
+
+    def attachment_stopped(self, attachment_id: str, reason: str) -> None:
+        """同步边界阻止了发送：撤权记为错误；取消已由取消方写入状态，这里不再改动。"""
+        if reason == "access_denied":
+            self.store.attachment_result(attachment_id, "failed", detail="access_denied", expected="uploading")
+
+    async def deliver_attachment(self, account, channel) -> bool:
+        """投递下一件附件：独立上传并发送，逐件记录实际结果；不沿用回调，主动推送到原会话。
+
+        最终帧交给 socket 之前有一个同步边界（before_send）：先复核授权，再把“上传中”换成“发送中”，
+        任一不成立就阻止发送。边界之前的结果只在状态仍是“上传中”时写入，尝试期间被取消的附件
+        不会被改回待投递；边界之后按“发送中”记真实回执，可能已发出的一律不重发。
+        """
+        row = self.store.next_attachment(account.id)
+        if row is None:
+            return False
+        attachment_id = row["id"]
+        message = InboundMessage(**json.loads(row["payload"]))
+        task = self.store.task_for(message, row["task_id"], delegate=message.sender_id in account.task_delegates)
+        if task is None or not self.task_scope_permitted(account, message, task):
+            self.store.attachment_result(attachment_id, "failed", detail="access_denied", expected="pending")
+            return True
+        if not self.store.attachment_enter(attachment_id, "uploading", expected="pending"):
+            return True  # 与取消同时发生：状态已由取消写入
+        stop, handed = [], []
+
+        def before_send():
+            if not self.task_scope_permitted(account, message, task):
+                stop.append("access_denied")
+            elif not self.store.attachment_enter(attachment_id, "sending", expected="uploading"):
+                stop.append("cancelled")
+            else:
+                handed.append(True)
+                return
+            raise NotSent("附件不再投递")
+
+        try:
+            content = await asyncio.to_thread(attachments.read_staged, self.config.home, row)
+        except OSError:
+            self.store.attachment_result(attachment_id, "failed", detail="受控副本缺失或与登记不一致，未投递",
+                                         expected="uploading")
+            log.warning("attachment copy unavailable task=%s attachment=%s", row["task_id"], attachment_id)
+            return True
+        try:
+            await channel.send_attachment(row["chat_type"], row["chat_id"], row["name"], row["media"], content,
+                                          before_send=before_send)
+        except Exception as error:
+            if stop and not handed:
+                self.attachment_stopped(attachment_id, stop[0])
+            elif isinstance(error, DeliveryRejected):
+                # 平台明确拒绝最终帧：请求已发出并收到定论，记为错误（不因取消请求改记已取消）；
+                # 按拒绝发生的阶段记录，上传阶段被拒的附件不会停在“上传中”。
+                errcode = getattr(error, "errcode", None)
+                self.store.attachment_result(attachment_id, "failed", detail=f"企微接口返回 errcode={errcode}"
+                                            if type(errcode) is int else type(error).__name__,
+                                            expected="sending" if handed else "uploading")
+                log.warning("attachment rejected task=%s attachment=%s stage=%s error=%s", row["task_id"], attachment_id,
+                            "sending" if handed else "uploading", type(error).__name__)
+            elif handed:
+                if isinstance(error, NotSent):
+                    self.attachment_unsent(row, "未发出")
+                else:
+                    self.store.attachment_result(attachment_id, "unconfirmed",
+                                                 detail=f"送达状态不明，未重发：{type(error).__name__}",
+                                                 expected="sending")
+                    log.warning("attachment unconfirmed task=%s attachment=%s error=%s",
+                                row["task_id"], attachment_id, type(error).__name__)
+            else:
+                self.attachment_retry(row, "未发出" if isinstance(error, NotSent) else "素材上传未完成",
+                                      expected="uploading")
+        else:
+            if handed:
+                self.store.attachment_result(attachment_id, "sent", expected="sending")
+            elif stop:
+                self.attachment_stopped(attachment_id, stop[0])
+            else:
+                self.attachment_retry(row, "未发出", expected="uploading")
+        return True
+
     async def delivery_loop(self, account, channel):
         while True:
             if not await self.deliver_once(account, channel):
                 await asyncio.sleep(0.25)
 
+    def cleanup_attachments(self, now: float | None = None) -> int:
+        """删除登记满 24 小时的附件：先删登记时的原产物和受控副本，再删登记行。
+
+        原产物无法核对或删除失败时整条登记保留，下次再试；原路径上已是别的文件时保留那个文件。
+        返回本次移除的登记数。
+        """
+        removed = 0
+        moment = time.time() if now is None else now
+        for row in self.store.expired_attachments(moment - attachments.RETENTION):
+            prefix = f"{row['detail']}；" if row["detail"] else ""
+            try:
+                state = attachments.remove_files(self.config.home, row)
+            except attachments.OriginalUnchecked:
+                self.store.attachment_note(row["id"], prefix + "等待清理：无法核对登记时的原产物")
+                log.info("attachment kept task=%s attachment=%s reason=原产物无法核对", row["task_id"], row["id"])
+                continue
+            except OSError as error:
+                self.store.attachment_note(row["id"], prefix + f"等待清理：删除失败（{type(error).__name__}）")
+                log.warning("attachment cleanup failed task=%s attachment=%s error=%s",
+                            row["task_id"], row["id"], type(error).__name__)
+                continue
+            if state == attachments.REPLACED:
+                log.info("attachment original replaced, kept task=%s attachment=%s", row["task_id"], row["id"])
+            self.store.delete_attachment(row["id"])
+            removed += 1
+        return removed
+
+    async def cleanup_loop(self):
+        """启动后补做已到期的清理，此后每天当地 00:00 运行一次。"""
+        while True:
+            try:
+                if self.cleanup_attachments():
+                    log.info("attachments cleaned")
+            except sqlite3.Error:
+                raise
+            except Exception:
+                log.exception("附件清理异常")
+            await asyncio.sleep(seconds_until_midnight())
+
+    def _upgrade_contexts(self, workspaces, block: str) -> int:
+        upgraded = 0
+        for account_id, chat_key, stored in workspaces:
+            # 没有记录工作目录的会话按绑定路径推算；只改这些会话自己的上下文文件，不扫描磁盘。
+            directory = Path(stored) if stored else session_workspace(self.root, account_id, chat_key)
+            try:
+                if not directory.is_absolute():
+                    raise ValueError("会话工作目录不是绝对路径")
+                # 已发布版本的旧附件块整段换成新块；没有附件说明的旧文件在“消息约定”前插入。
+                # 已发布版本的旧附件块整块换成新块；本节若是其他版本（例如上次运行写的是“未启用”）整节替换。
+                upgraded += upgrade(directory, block, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK,
+                                    section=ATTACHMENT_HEADING)
+            except (OSError, ValueError, RuntimeError) as error:
+                log.warning("会话上下文未升级 account=%s directory=%s error=%s",
+                            account_id, directory, type(error).__name__)
+        return upgraded
+
+    async def upgrade_contexts(self) -> int:
+        """给所有已登记会话现存的 bridge-context.md 换上带命令模板的附件说明，保留原有范围与风格。"""
+        return await asyncio.to_thread(self._upgrade_contexts, self.store.registered_workspaces(),
+                                       attachment_block(self.attach.command_template()))
+
     async def run(self, channels, stopping: asyncio.Event):
-        async with asyncio.TaskGroup() as workers:
-            loops = [workers.create_task(self.execution_loop(workers)), workers.create_task(self.cancel_loop())]
-            for account_id, channel in channels.items():
-                account = self.accounts[account_id]
-                if account.wecom_identity is not None:
-                    loops.append(workers.create_task(self.refresh_session_names(account)))
-                loops.extend((workers.create_task(channel.run()), workers.create_task(self.inbound_loop(account)),
-                              workers.create_task(self.inbound_loop(account, control=True)),
-                              workers.create_task(self.delivery_loop(account, channel))))
-            await stopping.wait()
-            for loop in loops:
-                loop.cancel()
-            for worker in self.active_workers:
-                worker.cancel()
+        try:
+            await self.attach.start()
+        except (OSError, ValueError) as error:
+            # 登记入口建不起来不影响任务执行：这次运行不能登记附件，上下文会如实写明“未启用”。
+            log.error("附件登记入口未启动，本次运行不能登记附件：%s", type(error).__name__)
+            await self.attach.stop()
+        # 入口的启动状态确定之后才升级上下文：写进去的命令模板与本次运行能否登记一致。
+        await self.upgrade_contexts()
+        try:
+            async with asyncio.TaskGroup() as workers:
+                loops = [workers.create_task(self.execution_loop(workers)), workers.create_task(self.cancel_loop()),
+                         workers.create_task(self.cleanup_loop())]
+                for account_id, channel in channels.items():
+                    account = self.accounts[account_id]
+                    if account.wecom_identity is not None:
+                        loops.append(workers.create_task(self.refresh_session_names(account)))
+                    loops.extend((workers.create_task(channel.run()), workers.create_task(self.inbound_loop(account)),
+                                  workers.create_task(self.inbound_loop(account, control=True)),
+                                  workers.create_task(self.delivery_loop(account, channel))))
+                await stopping.wait()
+                for loop in loops:
+                    loop.cancel()
+                for worker in self.active_workers:
+                    worker.cancel()
+        finally:
+            await self.attach.stop()
+
+
+def seconds_until_midnight(now: float | None = None) -> float:
+    """到下一个当地 00:00 的秒数。当地时区取系统时区，与管理台按日统计的约定一致。"""
+    moment = time.time() if now is None else now
+    local = datetime.fromtimestamp(moment).astimezone()
+    following = datetime.combine(local.date() + timedelta(days=1), datetime_time.min).astimezone()
+    return max(1.0, following.timestamp() - moment)

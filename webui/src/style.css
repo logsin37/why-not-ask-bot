@@ -92,3 +92,53 @@ body { margin: 0; }
   background: #f0f0f0;
   outline: 1px solid currentColor;
 }
+
+/* 附件：投递状态上的可点击错误标记、预览舞台与媒体 */
+.attachment-status-button {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.attachment-status-button:focus-visible {
+  outline: 2px solid #1677ff;
+  outline-offset: 2px;
+}
+
+.attachment-error-detail {
+  max-width: 360px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.attachment-stage {
+  min-height: 240px;
+  padding: 16px;
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+  background: #fafafa;
+}
+
+.attachment-stage-full {
+  min-height: calc(100vh - 300px);
+}
+
+.attachment-media {
+  display: block;
+  max-width: 100%;
+  max-height: 70vh;
+  margin: 0 auto 8px;
+}
+
+.attachment-media.attachment-image {
+  object-fit: contain;
+}
+
+.text-block.attachment-code {
+  max-height: 70vh;
+  white-space: pre;
+  overflow-wrap: normal;
+}

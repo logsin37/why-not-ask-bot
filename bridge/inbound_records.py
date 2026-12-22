@@ -32,7 +32,18 @@ DETAILS = {
     "cancelled": "任务已取消。",
 }
 
-INBOUND_SELECT = """
+# /取消 停下本任务尚未投递的附件后，后台把这件附件记为 cancelled，并在 detail 里写上“已取消”
+# （store.py：「结果通知已取消，附件未投递」「任务执行先于取消结束，附件未投递，已取消」，
+# 最终帧确定没发出或被拒的为「已请求取消，…，已取消」）。任务本身失败、结果未通知（授权失效）
+# 留下的未投递附件没有这个标记，不算用户取消；「任务已取消，附件未投递」只出现在任务状态为
+# cancelled 时，不满足下面的 succeeded 条件。清理过期副本只在 detail 后追加说明，所以按子串匹配。
+ATTACHMENT_STOPPED = ("EXISTS (SELECT 1 FROM attachments x WHERE x.task_id=t.id AND x.status='cancelled'"
+                      " AND x.detail LIKE '%已取消%')")
+# 正在发送的那一件不能撤回，只打取消标记；随后仍按真实送达结果记录。
+ATTACHMENT_STOPPING = "EXISTS (SELECT 1 FROM attachments x WHERE x.task_id=t.id AND x.status='sending' AND x.stop=1)"
+ATTACHMENT_CANCEL_NOTE = {"cancelled": "附件投递已取消。", "cancelling": "附件投递中，已请求取消。"}
+
+INBOUND_SELECT = f"""
     SELECT i.seq, i.received, i.message_id, a.channel, i.account_id, i.chat_type, i.chat_id,
            i.processed, i.reason,
            json_extract(i.payload, '$.message_type') AS message_type,
@@ -49,8 +60,15 @@ INBOUND_SELECT = """
              ELSE 'conversation'
            END AS type,
            CASE
-              WHEN t.state='cancelled' OR i.reason='cancelled' OR o.status='cancelled' THEN 'cancelled'
-              WHEN t.state='cancelling' OR o.status='stop_retry' THEN 'cancelling'
+             WHEN t.state IS NOT 'succeeded' THEN NULL
+             WHEN {ATTACHMENT_STOPPED} THEN 'cancelled'
+             WHEN {ATTACHMENT_STOPPING} THEN 'cancelling'
+           END AS attachment_stop,
+           CASE
+              WHEN t.state='cancelled' OR i.reason='cancelled' OR o.status='cancelled'
+                   OR t.state='succeeded' AND {ATTACHMENT_STOPPED} THEN 'cancelled'
+              WHEN t.state='cancelling' OR o.status='stop_retry'
+                   OR t.state='succeeded' AND {ATTACHMENT_STOPPING} THEN 'cancelling'
               WHEN i.reason IN ('review_error','internal_error') OR t.state='uncertain'
                OR t.state='failed' AND (d.status IS NULL OR d.status!='rejected')
                OR o.status IN ('failed','unconfirmed') AND dd.detail IS NOT 'access_denied'
@@ -165,6 +183,15 @@ class InboundFlow:
 
     def reply(self):
         status, detail = self.row["reply_status"], self.row["reply_detail"]
+        stop = self.row["attachment_stop"]
+        note = ATTACHMENT_CANCEL_NOTE[stop] if stop else ""
+        if stop and status == "sent":
+            # 执行已成功，/取消 只停下了附件：正文回执保持真实，附件的取消写进说明。
+            self.set("reply", stop, f"结果正文已送达；{note}")
+            return
+        if stop and status == "cancelled":
+            self.set("reply", "cancelled", f"待发送的通知已取消，{note}")
+            return
         if status in {"sending", "sent"}:
             self.set("reply", {"sending": "running", "sent": "success"}[status])
         elif status == "stop_retry":
@@ -180,6 +207,10 @@ class InboundFlow:
         elif status == "unconfirmed":
             message = "未取得企微送达确认。"
             self.set("reply", "error", f"{message}（{detail}）" if detail else message)
+        if stop:
+            # 正文尚未送达或结果不明：保留上面的真实回执，只补充附件已停下的事实。
+            step = self.steps.get("reply")
+            self.set("reply", step["status"] if step else stop, f"{step['detail']} {note}" if step else note)
 
     def project(self):
         row = self.row
@@ -191,7 +222,9 @@ class InboundFlow:
             else:
                 self.conversation()
             self.reply()
-            if row["status"] == "cancelled" and not any(step["status"] == "cancelled" for step in self.steps.values()):
+            # 附件被 /取消 停下时取消已写在 reply 节点，不再说“任务在开始下一步前已取消”。
+            if (row["status"] == "cancelled" and not row["attachment_stop"]
+                    and not any(step["status"] == "cancelled" for step in self.steps.values())):
                 self.set("cancel", "cancelled", "任务在开始下一步前已取消。")
         fields = ("seq", "received", "message_id", "channel", "account_id", "chat_type", "chat_id",
                   "message_type", "task_id", "type", "status")

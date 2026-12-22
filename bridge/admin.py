@@ -29,7 +29,8 @@ log = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("web") / "dist"
 SECURITY_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                     "X-Content-Type-Options": "nosniff"}
-CSP = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+CSP = ("default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
+       "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
 
 def default_cli() -> str:
@@ -220,7 +221,7 @@ def application(manager, token, config: AdminConfig):
 
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
-    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/settings"):
+    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments", "/settings"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
     return app

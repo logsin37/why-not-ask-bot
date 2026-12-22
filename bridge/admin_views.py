@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .admin_attachments import AttachmentFiles, attachment_filters
 from .admin_records import MAX_PAGE_SIZE, Records, REVIEW_OUTCOMES
 from .inbound_records import INBOUND_STATUSES, INBOUND_TYPES
 from .review import review_prompt
@@ -181,6 +182,20 @@ def register_views(app, manager, error_message):
         return await asyncio.to_thread(records.im_users, page, size,
                                        **filters(request, "channel", "account_id", "q"))
 
+    files = AttachmentFiles(manager.home)
+
+    async def attachments(request):
+        page, size = pagination(request)
+        return await asyncio.to_thread(records.attachments, page, size, accounts=session_config()[1],
+                                       **attachment_filters(request))
+
+    async def attachment_file(request):
+        found = await asyncio.to_thread(records.attachment, request.match_info["id"], accounts=session_config()[1])
+        if found is None:
+            return None
+        item, source = found
+        return await files.serve(request, item, source)
+
     def session_config():
         try:
             current = config()
@@ -217,7 +232,8 @@ def register_views(app, manager, error_message):
                 return web.json_response({"error": error_message(error)}, status=500)
             if result is None:
                 return web.json_response({"error": "未找到这条记录。"}, status=404)
-            if isinstance(result, web.Response):
+            # web.Response 与已 prepare 的 web.StreamResponse（附件字节流）都原样返回。
+            if isinstance(result, web.StreamResponse):
                 return result
             return web.json_response(result)
 
@@ -230,5 +246,7 @@ def register_views(app, manager, error_message):
                           ("reviews", reviews), (r"reviews/{id:[0-9]{1,19}}", review),
                           ("inbound", inbound),
                           ("sessions", sessions), ("sessions/{id}", session), ("im-users", im_users),
+                          ("attachments", attachments),
+                          (r"attachments/{id:a-[0-9a-f]+}/{kind:preview|download}", attachment_file),
                           ("system-settings", settings)):
         route(path, handler)
