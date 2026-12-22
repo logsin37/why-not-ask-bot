@@ -9,7 +9,7 @@
 ### 能做什么
 
 - 支持企微私聊和群聊 `@`，通过官方 SDK 建立长连接，工作站无需暴露公网回调端口。一套后台可管理多个独立 Bot 账号，每个 Bot 使用自己的凭据、资源、角色和会话；飞书、钉钉暂未接入。
-- 私聊可直接发截图；私聊和群聊 `@` 都可把说明和截图一起发。支持 PNG、JPEG、GIF 和 WebP，每条最多 5 张。从 `v0.4.2` 起，Bridge 会按需缩小或压缩静态图片，审核和执行使用同一份处理后的图像。审核与执行模型都需要支持图片输入。
+- 私聊可直接发截图；私聊和群聊 `@` 都可把说明和截图一起发。支持 PNG、JPEG、GIF 和 WebP，每条最多 5 张。Bridge 会按需缩小或压缩静态图片，审核和执行使用同一份处理后的图像。审核与执行模型都需要支持图片输入。从 `v0.4.6` 起，新图片以内联附件保存到 OpenCode 消息历史，供桌面端显示缩略图。
 - 可选启用企微人员登记门禁。未登记人员只能发送整条 `【userInit:你的企微姓名】`，桥接器按当前 Bot 调用 `wecom-cli` 通讯录搜索，并只在返回人员标识与当前回调身份完全一致时缓存姓名、别名、部门和职务；登记成功只证明身份，仍需通过现有 RBAC。
 - 复用已运行的 OpenCode 服务、模型、工具、Skill 和 MCP。桥接器只给自己管理的 `sessionID` 下发权限，个人 OpenCode 会话继续使用原权限。可在 OpenCode Web 查看机器人会话记录；桥接运行任务时，避免在同一机器人会话同时发消息。
 - 收到任务编号后，可以查询状态和结果、请求取消，或基于先前任务继续委托。工作站上可用 systemd 用户服务常驻。
@@ -29,7 +29,7 @@ flowchart LR
 ```
 
 1. **接收和审核。** 按 `(account_id, message_id)` 去重。Python 检查来源和会话权限；启用人员登记门禁时，先检查该 Bot 的人员缓存，未登记消息只回复登记指引，不下载图片、不审核、不创建执行任务。审核模型仅判定是否触发安全拦截规则。模型拦截或审核接口出错时不派发；正常请求的歧义由 OpenCode 处理。
-2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。桥接器按会话角色下发 OpenCode 权限；执行消息以用户原文开头，图片仍随同一轮提交。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
+2. **排队和执行。** 一个 `(account_id, chat_type, chat_id)` 对应一个持久 OpenCode 会话。桥接器按会话角色下发 OpenCode 权限；消息的 `[Bridge]` 部分标明上下文版本、任务和发言人，`[User]` 部分保留用户原文，图片作为同一轮的原生附件提交。同会话顺序执行；授权路径或 Shell `workdir` 重叠时也会串行，其余任务按 `parallel_tasks` 并行。派发复核资源快照，续用会话还会核对已提交的历史任务权限。
 3. **记录和回传。** SQLite 分开记录审核调用、任务和投递状态。优先用原企微回调回复，回调不可用时可主动推送到原会话。结果发送失败或未确认时，可按编号在原会话查询。重启后会与 OpenCode 核对未完成任务，状态待确认时保留相关队列顺序。
 
 应用 **home** 默认是 `~/.wnab/`：配置在 `config/accounts.yaml`，SQLite 在 `state/bridge.sqlite`，日志在 `logs/bridge.log`，管理页运行文件在 `run/`。`data_root` 只决定会话工作目录 `<data_root>/conversations/`，每轮有独立的 `artifacts/` 和 `tmp/`；不填时跟随应用 home。
@@ -45,7 +45,7 @@ flowchart LR
 
 从 `v0.4.3` 起，每个 Bot 的授权统一通过 `access` 配置。每项资源用 `description` 说明用途。角色通过 `resources` 引用资源 ID，再由 `default_role`、`direct_roles`、`group_roles` 绑定到未单独配置的会话、指定私聊和指定群。群角色对该群成员共同生效；默认角色为 `null` 时，只接收有角色的会话。私聊或群显式绑定 `null` 会停用该会话。SQLite 中的单会话绑定优先于 YAML，修改即时影响后续准入、派发和结果回传；已提交给 OpenCode 的任务不会因此自动中断。
 
-桥接器在每个会话的工作目录维护一份只读 `bridge-scope.json`，把有效 `scope` 和资源说明 `resources` 放在一起。每轮只附清单的 `path` 和 `modified_at`；同一份清单内容不变时保留修改时间。OpenCode 需要用资源时可按需读取或复用上下文中的同版本清单。实际授权由桥接器校验并下发，读取清单不会增加权限。
+从 `v0.4.6` 起，桥接器在每个会话的工作目录维护一份只读 `bridge-context.md`，汇总会话信息、本轮获准资源、回复风格、任务目录和消息约定。每轮只引用相对路径与版本；完整的同版本内容仍在模型上下文中时可以复用，否则用 `read` 读取。内容不变时保留版本，历史 `bridge-scope.json` 不再更新。实际授权由桥接器校验并下发，读取清单不会增加权限。
 
 `resources: []` 可用于问答和整理会话文本。需要「切到 `test` 后读代码」时，同时授予切分支的 Shell 资源和仓库的 `path` 读取资源。OpenCode 的命令规则与目录规则分别检查，`workdir` 增加外部目录权限并提示模型使用该目录，不能将一条命令硬性绑定到该目录。
 
@@ -152,9 +152,9 @@ npm --prefix webui run build
 | `accounts[].default_reply_style_markdown_path` | 可选，仅对该 Bot 生效。填绝对路径或 `~/` 开头的 `.md` / `.markdown` 路径，例如 `~/.wnab/default_reply_style.md`。放在桥接私有子目录以外；缺失或未配置时用默认口吻。 |
 | `data_root`、`parallel_tasks` | 省略 `data_root` 时，工作目录跟随应用 home；可填写独立的专用目录，例如 `~/wnab-data`。已有会话保留原 `data_root`，避免 OpenCode 会话保存的工作目录发生变化。 |
 
-回复风格文件无需注册为 Skill。桥接器只传路径和 UTC 修改时间，OpenCode 用原生 `read` 按需读取；同会话可复用当前上下文里的同版本规则。编辑或删除文件在下次派发时生效；修改 YAML 里的路径按常规配置流程重启桥接器。受理、取消、审核等固定提示由桥接器生成。
+回复风格文件无需注册为 Skill。桥接器把正文写入 `bridge-context.md`，只用于调整回复口吻。编辑或删除文件在下次派发时生效；修改 YAML 里的路径按常规配置流程重启桥接器。受理、取消、审核等固定提示由桥接器生成。
 
-[企微普通消息回调](https://developer.work.weixin.qq.com/document/path/101463)不带群名或发言人姓名。启用人员登记门禁后，Bridge 会在每轮群聊委托的原文下方标明已核实的姓名、企微 user id 和主部门；user id 用于区分同名成员。此前已发往 OpenCode 的消息没有这行标注；新委托会提示模型不要猜测这些历史消息的发言人。
+[企微普通消息回调](https://developer.work.weixin.qq.com/document/path/101463)不带群名或发言人姓名。启用人员登记门禁后，Bridge 会在每轮 `[Bridge]` 中标明已核实的姓名（别名）、主部门和用于区分同名成员的企微 user ID。有群名时写入会话上下文文件。未标注发言人的历史消息仍视为作者未知。
 
 #### 企微人员登记与名称缓存
 
@@ -206,7 +206,7 @@ wecom_identity:
 
    需要开机后无人登录也能运行时，确认 `loginctl show-user "$(id -un)" -p Linger` 显示 `Linger=yes`；必要时由具备权限的操作者执行 `loginctl enable-linger "$(id -un)"`。OpenCode 自身也需要能在开机后启动。若非登录终端报用户总线不可用，确认用户运行时目录和总线实际存在，然后在该用户下设置 `export XDG_RUNTIME_DIR="/run/user/$(id -u)"` 再试 `systemctl --user`。
 
-3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。在 OpenCode Web 中打开对应会话，新提交的消息应以原文开头，资源清单只显示引用。验收图片功能时，再在私聊直接发一张图，或把截图和问题放在同一条消息里，核对回复是否读到了图中内容。
+3. **确认服务与业务都正常。** `systemctl --user status why-not-ask-bot` 应显示正在运行。新版参考单元通过 `--start-bridge` 随管理台启动桥接器。在同一程序目录运行 `python3 start.py` 打开已有管理页。看页面的企微连接状态和应用 home 下的 `logs/bridge.log`，再从授权会话发测试文本核对编号和结果。在 OpenCode 中打开对应会话，检查新消息的 `[Bridge]`、`[User]` 与上下文文件版本。验收图片功能时，在私聊直接发图或把截图和问题放在同一条消息里，核对模型读图结果，并在桌面端重开会话确认新图片的缩略图。旧消息的附件来源不会自动改写。
 
    ```sh
    journalctl --user -u why-not-ask-bot -n 60 --no-pager
@@ -218,6 +218,8 @@ wecom_identity:
 配置文件变更后重新跑配置校验，再重启桥接器；改 unit 后先 `daemon-reload`。`已有桥接进程使用该状态目录` 时查现有进程，不要删除锁文件或 SQLite。审核问题可在管理台打开「Bot → 审核记录」详情，也可查 `state/bridge.sqlite` 的 `review_calls`。`block` 是模型拦截，`error` 是未取得有效结论，`started` 表示尚未记录结果（例如进程中止）。通过 `inbox_seq` 关联入站消息，历史管理页测试的该字段为空。自 v0.4.1 起，`review_payloads` 保存请求体（含提示词、委托和引用）与上游响应体（含上游返回的 `reasoning_content`）。写入前脱敏当前服务使用的凭据和响应中的凭据字段，请求头、响应头不入库。旧记录继续展示已有的调用参数、状态和结构化结论。工具被拒绝时核对角色资源和固定规则。
 
 图片下载或处理失败时，查 `logs/bridge.log` 中的「图片读取失败」；这类失败发生在送审前。单张下载上限为 100 MiB，按企微返回的加密数据计；动图保留原文件，单张最多 20 MiB、最长边 8192 像素，所有图片处理后合计最多 35 MiB。超限回执会指出哪张图触发限制，并提示裁剪、压缩或分开发送。审核请求记录保留图片附件项，隐藏图片数据。
+
+图文请求超过 CLI 参数长度时，Bridge 通过 OpenCode 本机后台服务的回环地址提交附件，沿用该服务的认证。请让 Bridge 和 OpenCode 后台服务以同一用户运行，并使用同一 `XDG_STATE_HOME`（默认 `~/.local/state`）。
 
 #### 公网反代配置
 

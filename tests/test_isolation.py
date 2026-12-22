@@ -173,13 +173,15 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
             self.permissions = permissions
 
         async def submit(self, session_id, message_id, text, *, files):
-            from urllib.parse import urlsplit
-            from urllib.request import url2pathname
-
+            # 图片随请求以完整 base64 data URI 提交，不再落盘成 file:// 附件。
             assert len(files) == 1
-            image_path = Path(url2pathname(urlsplit(files[0]["uri"]).path))
-            assert image_path.read_bytes() == b"fixture image bytes"
-            delivered.append((text, image_path))
+            assert set(files[0]) == {"uri", "name"} and files[0]["name"] == "image-1.png"
+            header, _, data = files[0]["uri"].partition(",")
+            assert header == "data:image/png;base64"
+            assert base64.b64decode(data, validate=True) == b"fixture image bytes"
+            assert files[0]["uri"] == image
+            assert not list(Path(self.directory).rglob("image-*"))
+            delivered.append(text)
 
         async def result(self, session_id, message_id):
             return "截图已读取。"
@@ -240,9 +242,10 @@ def test_wecom_images_stay_with_the_reviewed_turn(tmp_path, monkeypatch, case):
                             assert not delivered
                             assert "执行模型不支持图片" in outbox_text(bridge.store, seq)
                         else:
-                            (prompt, image_path), = delivered
-                            assert prompt.splitlines()[0] == text
-                            assert not image_path.exists()
+                            prompt, = delivered
+                            assert prompt.splitlines()[0] == "[Bridge]"
+                            assert prompt.endswith("\n\n[User]\n" + text)
+                            assert "images: 1" in prompt.splitlines()
                             assert "截图已读取" in outbox_text(bridge.store, seq)
                 assert not bridge.store.runnable(account.id)
                 assert bridge.store.image_sources(seq) == bridge.store.image_files(seq) == []

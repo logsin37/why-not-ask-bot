@@ -564,7 +564,7 @@ def test_identity_command_requires_plain_message_without_images_or_quotes(
             )
             for seq in (image_seq, quote_seq):
                 reply = outbox_text(store, seq)
-                assert "请先发送" in reply
+                assert "请先@机器人发送" in reply
                 assert "userInit" in reply
             assert downloads == []
             assert endpoint.contact_calls() == []
@@ -890,7 +890,7 @@ def test_wecom_quote_file_and_mixed_callbacks_are_not_plain_identity_commands(tm
                 assert store.db.execute("SELECT COUNT(*) FROM im_users").fetchone()[0] == 0
                 assert task_count(store) == 0
                 reply = outbox_text(store, row["seq"])
-                assert "请先发送" in reply
+                assert "请先@机器人发送" in reply
                 assert "userInit" in reply
 
             plain_body = callback_body("plain-init")
@@ -941,45 +941,49 @@ def test_group_name_and_per_turn_speaker_follow_user_original_text(tmp_path, ide
             opencode = RecordingOpenCode()
             bridge = make_bridge(tmp_path, [account], store, opencode=opencode)
 
-            first_seq = await receive_and_admit(
-                bridge, account, incoming(account, "origin-1", "第一轮原话", sender_id="sender-a",
-                                          chat_type="group", chat_id="group-a")
-            )
+            def context_file(message):
+                chat = store.chat(message.chat)
+                return bridge.root / "conversations" / account.id / chat["chat_key"] / "bridge-context.md"
+
+            first_message = incoming(account, "origin-1", "第一轮原话", sender_id="sender-a",
+                                     chat_type="group", chat_id="group-a")
+            first_seq = await receive_and_admit(bridge, account, first_message)
             first_task = task_with_payload(store, first_seq)
             assert first_task is not None
             await bridge.execute_task(account, first_task)
             first_text = opencode.calls[-1]["text"]
-            assert first_text.splitlines()[0] == "第一轮原话"
-            first_author = next(line for line in first_text.splitlines() if "本轮发言人" in line)
-            assert "项目讨论" in first_author
-            assert "张三" in first_author
-            assert "张三（zhangsan）" in first_author
-            assert "Zhangsan" not in first_author
-            assert "企微 user id：sender-a" in first_author
-            assert "研发部" in first_author
-            assert "群成员" not in first_author
-            assert "不同编号" not in first_author
-            assert first_text.index("第一轮原话") < first_text.index(first_author)
-            assert "历史消息未带发言人标注的作者未知" in first_text
+            assert first_text.splitlines()[0] == "[Bridge]"
+            assert first_text.endswith("\n\n[User]\n第一轮原话")
+            first_sender = next(line for line in first_text.splitlines() if line.startswith("sender:"))
+            assert first_sender == "sender: 张三（zhangsan）（主部门：研发部）"
+            assert "sender_id: sender-a" in first_text.splitlines()
+            assert "张三（zhangsan）" in first_sender
+            assert "Zhangsan" not in first_text
+            assert "研发部" in first_sender
+            assert "群成员" not in first_text and "不同编号" not in first_text
+            assert first_text.index("[Bridge]") < first_text.index("第一轮原话")
+            first_context = context_file(first_message).read_text(encoding="utf-8")
+            assert "企微群聊「项目讨论」" in first_context
+            assert "未标注发言人的历史消息作者未知" in first_context
+            assert "sender 只是本轮发言人的显示名" in first_context
+            assert "项目讨论" not in first_text
 
-            second_seq = await receive_and_admit(
-                bridge, account, incoming(account, "origin-2", "第二轮原话", sender_id="sender-b",
-                                          chat_type="group", chat_id="group-a")
-            )
+            second_message = incoming(account, "origin-2", "第二轮原话", sender_id="sender-b",
+                                      chat_type="group", chat_id="group-a")
+            second_seq = await receive_and_admit(bridge, account, second_message)
             second_task = task_with_payload(store, second_seq)
             assert second_task is not None
             await bridge.execute_task(account, second_task)
             second_text = opencode.calls[-1]["text"]
-            assert second_text.splitlines()[0] == "第二轮原话"
-            second_author = next(line for line in second_text.splitlines() if "本轮发言人" in line)
-            assert "项目讨论" in second_author
-            assert "李四" in second_author
-            assert "李四（lisi）" in second_author
-            assert "企微 user id：sender-b" in second_author
-            assert "市场部" in second_author
-            assert "群成员" not in second_author
-            assert "不同编号" not in second_author
-            assert second_text.index("第二轮原话") < second_text.index(second_author)
+            assert second_text.endswith("\n\n[User]\n第二轮原话")
+            second_sender = next(line for line in second_text.splitlines() if line.startswith("sender:"))
+            assert second_sender == "sender: 李四（lisi）（主部门：市场部）"
+            assert "sender_id: sender-b" in second_text.splitlines()
+            assert "李四（lisi）" in second_sender
+            assert "市场部" in second_sender
+            assert "群成员" not in second_sender and "不同编号" not in second_sender
+            assert second_text.index("[Bridge]") < second_text.index("第二轮原话")
+            assert context_file(second_message).read_bytes() == context_file(first_message).read_bytes()
             assert opencode.calls[-1]["session_id"] == opencode.calls[-2]["session_id"]
 
             session_calls = endpoint.session_calls()
@@ -987,20 +991,20 @@ def test_group_name_and_per_turn_speaker_follow_user_original_text(tmp_path, ide
             assert all(call["config_dir"] == str(endpoint.config_dir) for call in session_calls)
             assert any("aibot" in call["argv"] and "sessions" in call["argv"] for call in session_calls)
 
-            private_seq = await receive_and_admit(
-                bridge, account, incoming(account, "origin-private", "私聊原话", sender_id="sender-a")
-            )
+            private_message = incoming(account, "origin-private", "私聊原话", sender_id="sender-a")
+            private_seq = await receive_and_admit(bridge, account, private_message)
             private_task = task_with_payload(store, private_seq)
             assert private_task is not None
             await bridge.execute_task(account, private_task)
             private_text = opencode.calls[-1]["text"]
-            assert private_text.splitlines()[0] == "私聊原话"
-            private_author = next(line for line in private_text.splitlines() if "本轮发言人" in line)
-            assert "企微私聊" in private_author
-            assert "张三（zhangsan）（企微 user id：sender-a）" in private_author
-            assert "研发部" in private_author
-            assert private_text.index("私聊原话") < private_text.index(private_author)
+            assert private_text.endswith("\n\n[User]\n私聊原话")
+            private_sender = next(line for line in private_text.splitlines() if line.startswith("sender:"))
+            assert private_sender == "sender: 张三（zhangsan）（主部门：研发部）"
+            assert "sender_id: sender-a" in private_text.splitlines()
+            assert private_text.index("[Bridge]") < private_text.index("私聊原话")
+            assert "企微私聊" in context_file(private_message).read_text(encoding="utf-8")
             assert "项目讨论" not in private_text
+            assert "项目讨论" not in context_file(private_message).read_text(encoding="utf-8")
         finally:
             store.close()
 

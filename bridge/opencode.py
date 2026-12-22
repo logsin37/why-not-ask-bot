@@ -3,9 +3,11 @@
 import asyncio
 import json
 import math
+import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -35,6 +37,13 @@ class _APIError(OpenCodeError):
 _BRIDGE = "why-not-ask-bot"
 _AGENT = "build"
 _SETTINGS_MESSAGES = {"agent-switched", "model-switched", "location-switched"}
+# `opencode api --data` takes a literal JSON argument. Leave room on Windows for command-line
+# quoting and the other arguments; Linux limits a single argument to 128 KiB including its NUL.
+_ARGV_LIMIT = (16 if os.name == "nt" else 128) * 1024
+_SERVICE_USER = "opencode"
+# How the CLI's own client maps a registration's advertised address (service-probe.ts).
+_LOOPBACK = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "localhost": "127.0.0.1", "127.0.0.1": "127.0.0.1",
+             "::": "[::1]", "::1": "[::1]"}
 
 
 def _id(value: str, prefix: str) -> str:
@@ -59,6 +68,37 @@ def _data(body: object, expected: type):
     if not isinstance(value, expected):
         raise OpenCodeUncertain("OpenCode 返回的 data 格式不符合 V2 API")
     return value
+
+
+def _overflows(body: dict) -> bool:
+    """Whether `opencode api --data` cannot carry this body as one argument."""
+    return len(json.dumps(body, ensure_ascii=False).encode("utf-8")) >= _ARGV_LIMIT
+
+
+def _registration(env) -> tuple[str, httpx.BasicAuth | None, dict]:
+    """The endpoint the CLI itself uses (packages/client/src/service-probe.ts): the background
+    service registered in `$XDG_STATE_HOME`, else `<home>/.local/state`, as `opencode/service.json`.
+    Only its loopback address is returned, so the password in that file never leaves this machine.
+    The messages name neither the password nor the file's content."""
+    home = env.get("USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
+    path = Path(env.get("XDG_STATE_HOME") or Path(home, ".local", "state"), "opencode", "service.json")
+    try:
+        registered = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise OpenCodeError("无法读取 OpenCode 本地后台服务登记，过大的请求未提交") from None
+    try:
+        url = urlsplit(registered["url"])
+        host, port = _LOOPBACK[url.hostname], url.port
+    except (KeyError, TypeError, ValueError):
+        raise OpenCodeError("OpenCode 本地后台服务登记不是本机回环地址，过大的请求未提交") from None
+    password = registered.get("password")
+    if (url.scheme != "http" or url.username is not None or url.password is not None
+            or url.path not in ("", "/") or url.query or url.fragment or port is None
+            or type(registered.get("pid")) is not int or registered["pid"] <= 0
+            or not isinstance(registered.get("version"), str) or not registered["version"].startswith("2.")
+            or password is not None and (not isinstance(password, str) or not password)):
+        raise OpenCodeError("OpenCode 本地后台服务登记无效，过大的请求未提交")
+    return f"http://{host}:{port}", httpx.BasicAuth(_SERVICE_USER, password) if password else None, registered
 
 
 class OpenCode:
@@ -98,17 +138,18 @@ class OpenCode:
         return any(item.get("id") == ref["id"] and item.get("providerID") == ref["providerID"]
                    and "image" in item.get("capabilities", {}).get("input", []) for item in models)
 
-    async def _request(self, method: str, path: str, body: dict | None = None):
-        if self.client is not None:
+    async def _request(self, method: str, path: str, body: dict | None = None, *, client: httpx.AsyncClient | None = None):
+        client = self.client if client is None else client
+        if client is not None:
             try:
                 kwargs = {} if body is None else {"json": body}
                 if path.endswith("/wait"):
-                    configured = self.client.timeout
+                    configured = client.timeout
                     kwargs["timeout"] = httpx.Timeout(
                         connect=configured.connect, write=configured.write,
                         pool=configured.pool, read=self.timeout,
                     )
-                response = await self.client.request(method, path, follow_redirects=False, **kwargs)
+                response = await client.request(method, path, follow_redirects=False, **kwargs)
             except httpx.HTTPError as exc:
                 raise OpenCodeUncertain(f"OpenCode HTTP 请求失败 ({type(exc).__name__})") from None
             status, output = response.status_code, response.content
@@ -154,9 +195,23 @@ class OpenCode:
             raise _APIError(method, path, status, value)
         return value
 
-    async def _session(self, session_id: str) -> dict | None:
+    @asynccontextmanager
+    async def _service(self):
+        """The background service behind the CLI, through its loopback address only: no proxy and
+        no redirects, so the registered password is sent to that service alone."""
+        base, auth, registered = _registration(self.cli_env if self.cli_env is not None else os.environ)
+        async with httpx.AsyncClient(base_url=base, auth=auth, timeout=self.timeout,
+                                     follow_redirects=False, trust_env=False) as client:
+            info = await self._request("get", "/api/info", client=client)
+            # The CLI's own probe: a server with another pid or version is not the registered one.
+            if (not isinstance(info, dict) or info.get("pid") != registered["pid"]
+                    or info.get("version") != registered["version"]):
+                raise OpenCodeError("OpenCode 本地后台服务与登记不一致，过大的请求未提交")
+            yield client
+
+    async def _session(self, session_id: str, *, client: httpx.AsyncClient | None = None) -> dict | None:
         try:
-            return _data(await self._request("get", f"/api/session/{session_id}"), dict)
+            return _data(await self._request("get", f"/api/session/{session_id}", client=client), dict)
         except _APIError as exc:
             if exc.missing("SessionNotFoundError", session_id):
                 return None
@@ -323,7 +378,19 @@ class OpenCode:
                 }
                 if files:
                     request["files"] = files
-                item = _data(await self._request("post", f"/api/session/{session_id}/prompt", request), dict)
+                path = f"/api/session/{session_id}/prompt"
+                if files and self.client is None and _overflows(request):
+                    async with self._service() as client:
+                        # The CLI just read this session; the service must hold that same binding.
+                        session = await self._session(session_id, client=client)
+                        if session is None:
+                            raise OpenCodeError("OpenCode 会话已删除")
+                        self._binding(session, session_id, self._bindings[session_id])
+                        if session.get("model") != ref or session.get("permissions", []) != rules:
+                            raise OpenCodeError("OpenCode 会话模型或权限已变更")
+                        item = _data(await self._request("post", path, request, client=client), dict)
+                else:
+                    item = _data(await self._request("post", path, request), dict)
                 payload = item.get("payload")
                 if (item.get("id") != message_id or item.get("sessionID") != session_id
                         or item.get("type") != "user" or not isinstance(payload, dict)

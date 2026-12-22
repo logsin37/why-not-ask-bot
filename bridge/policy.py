@@ -7,6 +7,7 @@ from .platform_paths import DEFAULT_HOME
 from .domain import (
     Account, InboundMessage, Key, McpResource, PathResource, Role, SkillResource, StrictModel, ToolResource,
 )
+from .scope import CONTEXT_FILE, LEGACY_SCOPE_FILE, context_path
 
 if TYPE_CHECKING:
     from .store import Store
@@ -64,10 +65,13 @@ def identity_directories(account: Account) -> tuple[Path, ...]:
 def make_permissions(account: Account, decision: ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
                      app_home: Path = DEFAULT_HOME, config_file: Path | None = None,
-                     reply_style_file: Path | None = None, scope_file: Path | None = None) -> list[dict]:
+                     context_file: Path | None = None, reply_style_file: Path | None = None) -> list[dict]:
     rules = []
+    context_paths = []
     style_paths = []
-    scope_paths = []
+    # 旧版 bridge-scope.json 可能留在会话目录：同样只读，不引导模型读取或改写。
+    legacy = directory / LEGACY_SCOPE_FILE
+    legacy_paths = (legacy.as_posix(), LEGACY_SCOPE_FILE)
 
     def add(action: str, resource: str, effect: str = "allow"):
         rules.append({"action": action, "resource": resource, "effect": effect})
@@ -114,19 +118,17 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
             add(resource.action, resource.pattern)
         elif isinstance(resource, McpResource):
             add(resource.action, "*")
+    if context_file is not None:
+        if context_file != context_path(directory):
+            raise ValueError(f"context_file 必须是会话工作目录根下的 {CONTEXT_FILE}")
+        # OpenCode names the context relative to the session; keep both spellings read-only.
+        context_paths.extend((context_file.as_posix(), context_file.relative_to(directory).as_posix()))
     if reply_style_file is not None:
+        # 风格正文由桥接器读取并内联：不再放行读取，只保留对风格文件本身的改写拒绝。
         style_paths.append(reply_style_file.as_posix())
         if reply_style_file.drive.lower() == directory.drive.lower():
-            # OpenCode uses a path relative to the session for reads inside its Git worktree.
+            # OpenCode uses a path relative to the session inside its Git worktree.
             style_paths.append(Path(relpath(reply_style_file, directory)).as_posix())
-        for path in style_paths:
-            add("read", path)
-        add("external_directory", reply_style_file.parent.as_posix().rstrip("/") + "/*")
-    if scope_file is not None:
-        if scope_file.parent != directory:
-            raise ValueError("scope_file 必须是会话工作目录根下的 bridge-scope.json")
-        # OpenCode names the manifest relative to the session; keep both spellings read-only.
-        scope_paths.extend((scope_file.as_posix(), scope_file.relative_to(directory).as_posix()))
     for path in private_directories(data_root or app_home, app_home):
         for action in ("read", "edit", "apply_patch", "external_directory"):
             path_rules(action, path, "deny")
@@ -137,9 +139,10 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
     if config_file is not None:
         for action in ("read", "edit", "apply_patch"):
             path_rules(action, config_file, "deny")
-    for path in scope_paths:
+    for path in context_paths:
         add("read", path)
-    for path in (*style_paths, *scope_paths):
+    # 会话目录可能落在可写资源范围内（如 workspace-files）：上下文文件、旧清单和风格文件的绝对、相对写法都拒绝改写。
+    for path in (*context_paths, *legacy_paths, *style_paths):
         for action in ("edit", "apply_patch"):
             add(action, path, "deny")
     add("shell", "rm *", "deny")

@@ -1,51 +1,91 @@
-"""会话目录里的 bridge-scope.json：桥接器为每个桥接会话维护的唯一授权范围清单。"""
+"""会话目录里的 bridge-context.md：桥接器为每个桥接会话维护的唯一低频上下文文件。
+
+模板首行 `# Bridge 会话上下文`，次行 `版本：<UTC 纳秒时间戳>`，其后是正文。
+版本在正文变化时生效为新时间戳并原子写入；正文（去掉版本行）不变时沿用原版本、不重写，
+mtime 变化不影响版本。每轮提示引用同一版本，模型据此复用已读内容。
+旧的 bridge-scope.json 不再生成；磁盘上已有的旧清单保留为历史产物，由原工作区处理。
+"""
 
 import contextlib
-import json
 import os
+import re
 import stat
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCOPE_FILE = "bridge-scope.json"
+CONTEXT_FILE = "bridge-context.md"
+# v0.4.5 及更早版本写入会话目录的旧清单；不再生成，磁盘上已有的仍按只读保护。
+LEGACY_SCOPE_FILE = "bridge-scope.json"
+TITLE = "# Bridge 会话上下文"
+VERSION = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z")
+HEADER = re.compile(re.escape(TITLE) + r"\n版本：(?P<version>[^\n]+)\n")
 
 
-def scope_path(directory: Path) -> Path:
-    return directory / SCOPE_FILE
+def context_path(directory: Path) -> Path:
+    return directory / CONTEXT_FILE
+
+
+def utc_timestamp(nanoseconds: int) -> str:
+    """纳秒 Unix 时间 → 保留纳秒的 UTC 时间，与文件 modified_at 同一格式。"""
+    seconds, fraction = divmod(nanoseconds, 1_000_000_000)
+    return f"{datetime.fromtimestamp(seconds, UTC).strftime('%Y-%m-%dT%H:%M:%S')}.{fraction:09d}Z"
 
 
 def modified_at(info: os.stat_result) -> str:
-    """保留纳秒的 UTC 修改时间，用作清单版本号。"""
-    seconds, nanoseconds = divmod(info.st_mtime_ns, 1_000_000_000)
-    return f"{datetime.fromtimestamp(seconds, UTC).strftime('%Y-%m-%dT%H:%M:%S')}.{nanoseconds:09d}Z"
+    """文件修改时间的 UTC 纳秒格式；管理台预览回复风格文件时用作版本号。"""
+    return utc_timestamp(info.st_mtime_ns)
 
 
-def scope_bytes(decision, resources: dict) -> bytes:
-    """同一获准范围始终生成相同的 UTF-8 内容。"""
-    document = {"resources": resources, "scope": decision.model_dump()}
-    return (json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+def next_version(previous: str | None = None) -> str:
+    """正文变化时生效的新版本：当前 UTC 时间，且与被替换的版本不同。"""
+    now = time.time_ns()
+    if utc_timestamp(now) == previous:
+        now += 1
+    return utc_timestamp(now)
 
 
-def publish(directory: Path, content: bytes) -> dict:
-    """发布清单并返回 {"path", "modified_at"}。
+def context_bytes(body: str, version: str) -> bytes:
+    """模板首行、版本行和正文合成文件内容。"""
+    return f"{TITLE}\n版本：{version}\n{body}".encode("utf-8")
 
-    内容一致时不写、不改 mtime；内容变化时在同一目录写临时文件后原子替换。
-    会话目录或清单位置已是符号链接（或其他非常规文件）时明确失败，不跟随写出会话。
+
+def parse(content: bytes) -> tuple[str, str] | None:
+    """拆出 (版本, 正文)；不是本模板的文件（含旧格式或损坏内容）返回 None。"""
+    try:
+        text = content.decode("utf-8")
+    except UnicodeError:
+        return None
+    match = HEADER.match(text)
+    if match is None or VERSION.fullmatch(match["version"]) is None:
+        return None
+    return match["version"], text[match.end():]
+
+
+def publish(directory: Path, body: str) -> dict:
+    """发布上下文并返回 {"path", "relative", "version"}。
+
+    正文与磁盘上现有文件一致时沿用其版本，不写、不改 mtime；正文变化时取新版本，
+    在同一目录写临时文件后原子替换。会话目录或上下文位置已是符号链接（或其他非常规文件）时
+    明确失败，不跟随写出会话。
     """
     if directory.resolve() != directory:
         raise ValueError("会话工作目录包含符号链接")
-    path = scope_path(directory)
+    path = context_path(directory)
     try:
         info = path.lstat()
     except FileNotFoundError:
         info = None
+    existing = None
     if info is not None:
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"{SCOPE_FILE} 不是普通文件（可能是符号链接），拒绝覆盖")
-        if path.read_bytes() == content:
-            return {"path": path.as_posix(), "modified_at": modified_at(info)}
-    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".bridge-scope-", suffix=".tmp")
+            raise ValueError(f"{CONTEXT_FILE} 不是普通文件（可能是符号链接），拒绝覆盖")
+        existing = parse(path.read_bytes())
+        if existing is not None and existing[1] == body:
+            return {"path": path.as_posix(), "relative": CONTEXT_FILE, "version": existing[0]}
+    content = context_bytes(body, next_version(existing[0] if existing else None))
+    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".bridge-context-", suffix=".tmp")
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(content)
@@ -58,5 +98,5 @@ def publish(directory: Path, content: bytes) -> dict:
         raise
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or path.read_bytes() != content:
-        raise ValueError(f"{SCOPE_FILE} 发布后与本轮获准范围不一致")
-    return {"path": path.as_posix(), "modified_at": modified_at(info)}
+        raise ValueError(f"{CONTEXT_FILE} 发布后与本轮上下文不一致")
+    return {"path": path.as_posix(), "relative": CONTEXT_FILE, "version": parse(content)[0]}
