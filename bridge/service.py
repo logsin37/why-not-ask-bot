@@ -29,16 +29,16 @@ IMAGE_READ_ERROR = "这条消息的图片无法读取，请重新发送截图。
 IMAGE_REVIEW_ERROR = "这条图片消息未完成安全审核，请稍后重试。"
 # 登记消息必须是整条单行纯文本【userInit:企微姓名】：姓名内不能再有【】、换行或控制字符，长度与 MAX_TEXT 一致。
 USER_INIT = re.compile(r"【userInit:([^【】\x00-\x1f\x7f]{1,%d})】" % MAX_TEXT)
-IDENTITY_GUIDE = "请先发送【userInit:你的企微姓名】完成企微身份登记（姓名须与企微通讯录一致），再重新发送要处理的内容。"
-IDENTITY_INVALID = "请整条发送【userInit:你的企微姓名】，姓名不能为空。"
-IDENTITY_UNVERIFIED = "未能核实你的企微身份：请使用企微通讯录中的姓名重新发送【userInit:你的企微姓名】。"
+IDENTITY_GUIDE = "请先@机器人发送【userInit:你的企微姓名】完成企微身份登记（姓名须与企微通讯录一致，示例中的括号需要带上），再重新发送要处理的内容。"
+IDENTITY_INVALID = "请@机器人整条发送【userInit:你的企微姓名】，姓名不能为空。"
+IDENTITY_UNVERIFIED = "未能核实你的企微身份：请@机器人，使用企微通讯录中的姓名重新发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。"
 IDENTITY_FAILURE = {
-    "timeout": "企微身份查询超时，请稍后重新发送【userInit:你的企微姓名】。",
-    "unavailable": "企微身份查询暂不可用，请稍后重新发送【userInit:你的企微姓名】。",
-    "cli_failed": "企微身份查询失败，请稍后重新发送【userInit:你的企微姓名】。",
-    "invalid_response": "企微身份查询失败，请稍后重新发送【userInit:你的企微姓名】。",
-    "unauthorized": "本机器人的企微身份查询尚未授权，请联系管理员处理后重新发送【userInit:你的企微姓名】。",
-    "bot_mismatch": "本机器人的企微身份查询与配置的机器人不一致，请联系管理员处理后重新发送【userInit:你的企微姓名】。",
+    "timeout": "企微身份查询超时，请稍后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
+    "unavailable": "企微身份查询暂不可用，请稍后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
+    "cli_failed": "企微身份查询失败，请稍后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
+    "invalid_response": "企微身份查询失败，请稍后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
+    "unauthorized": "本机器人的企微身份查询尚未授权，请联系本机器人Owner处理后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
+    "bot_mismatch": "本机器人的企微身份查询与配置的机器人不一致，请联系本机器人Owner处理后重新@机器人发送【userInit:你的企微姓名】（姓名须与企微通讯录一致，示例中的括号需要带上）。",
 }
 
 
