@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
-from . import admin_attachments
+from . import admin_attachments, admin_queue
 from .inbound_records import INBOUND_SELECT, InboundFlow
 from .service import session_workspace
 
@@ -426,6 +426,33 @@ class Records:
             item = admin_attachments.attachment_item(row)
             self._session_names(connection, [item], accounts)
         return item, admin_attachments.attachment_source(row)
+
+    def _queue_items(self, connection, rows, accounts):
+        """任务队列行 -> API 行，并按会话列表的同一规则回填会话名称。"""
+        items = [admin_queue.queue_item(row) for row in rows]
+        self._session_names(connection, items, accounts)
+        return items
+
+    def task_queue(self, page, page_size, *, accounts=(), **filters):
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            if connection is None:
+                return _page([], 0, page, page_size)
+            rows, total = admin_queue.queue_rows(connection, page_size, offset, **filters)
+            items = self._queue_items(connection, rows, accounts)
+        return _page(items, total, page, page_size)
+
+    def task_queue_entry(self, task_id, *, runtime, accounts=()):
+        """仍在队列中的一条任务及其排队诊断；不存在或状态已变（离开队列）时返回 None。"""
+        with self._read() as connection:
+            if connection is None:
+                return None
+            row = admin_queue.queue_row(connection, task_id)
+            if row is None:
+                return None
+            item = self._queue_items(connection, [row], accounts)[0]
+            item["queue"] = admin_queue.queue_diagnosis(connection, task_id, item["account_id"], runtime)
+        return item
 
     def session(self, session_id, page, page_size, *, data_root: Path | None = None, accounts=()):
         page, page_size, offset = _bounds(page, page_size)

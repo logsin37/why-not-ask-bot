@@ -249,3 +249,71 @@ export interface AttachmentFilter {
   status?: string;
   chat_type?: string;
 }
+
+/** Tasks the bridge has accepted but not finished; the queue list only ever holds these two states. */
+export type QueueState = 'queued' | 'running';
+
+/** `session` = same-session ordering, `path` = overlapping write path. */
+export type QueueBlockerKind = 'session' | 'path';
+
+/** One task that keeps a queued task from being dispatched. */
+export interface QueueBlocker {
+  kind: QueueBlockerKind;
+  task_id: string;
+  /** State of the blocking task: queued (earlier in the same session), running, cancelling or uncertain. */
+  state: string;
+  /** Write path of the queued task that overlaps; null for session blockers. */
+  path: string | null;
+  /** Write path of the blocking task; null for session blockers. */
+  blocking_path: string | null;
+}
+
+export type QueueReason =
+  | 'bridge_stopped'
+  | 'bot_disabled'
+  | 'session_blocked'
+  | 'path_blocked'
+  | 'slots_full'
+  | 'waiting_schedule'
+  | 'unknown';
+
+export interface QueueRuntime {
+  bridge_running: boolean;
+  /** null when the running config cannot be read or does not contain this Bot. */
+  bot_enabled: boolean | null;
+  /** Workers the running Bridge is executing right now; null when no Bridge is running. */
+  slots_used: number | null;
+  slots_total: number | null;
+}
+
+/** Why a queued task has not been dispatched, computed at request time. */
+export interface QueueDiagnosis {
+  /** First (most decisive) entry of `reasons`. */
+  reason: QueueReason;
+  /** Every reason that currently applies, most decisive first. */
+  reasons: QueueReason[];
+  /** Empty when nothing blocks the task. */
+  blockers: QueueBlocker[];
+  runtime: QueueRuntime;
+}
+
+export interface TaskQueueRow {
+  id: string;
+  /** Unix seconds, the inbox `received` time used by the other record pages. */
+  received: number | null;
+  state: QueueState;
+  /** 会话标识, the same `session_id` the session list shows. */
+  session_id: string;
+  channel: string | null;
+  account_id: string;
+  chat_type: string;
+  chat_id: string;
+  chat_name: string | null;
+}
+
+/** Detail of a task that is still queued; any other state (or an unknown id) is a 404. */
+export type TaskQueueDetail = TaskQueueRow & { queue: QueueDiagnosis };
+
+export interface TaskQueueFilter extends SessionFilter {
+  state?: string;
+}

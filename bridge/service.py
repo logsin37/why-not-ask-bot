@@ -19,6 +19,7 @@ from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
 from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
+from .schedule import dispatch_scope_current, parallel_paths, scope_current, stored_decision, stored_message, target_scope
 from .scope import CONTEXT_FILE, context_path, modified_at, publish
 from .store import Store
 
@@ -66,31 +67,6 @@ def short_reply(text: str, task_id: str | None = None) -> str:
         return text
     suffix = f"\n回复过长，已截断。任务编号 {task_id}。" if task_id else "\n回复过长，已截断。"
     return text.encode()[:MAX_REPLY_BYTES - len(suffix.encode())].decode(errors="ignore") + suffix
-
-
-def target_scope(account, decision: ResourceDecision) -> dict:
-    return {key: account.access.resources[key].model_dump() for key in decision.resources}
-
-
-def scope_current(account, message, task, store: Store) -> bool:
-    decision = stored_decision(task)
-    return (decision is not None and permitted(account, message, decision, store)
-            and target_scope(account, decision) == json.loads(task["target_scope"]))
-
-
-def stored_decision(task) -> ResourceDecision | None:
-    """已持久化的 RBAC 决策；旧格式或损坏的记录返回 None，按未获准处理。"""
-    try:
-        return ResourceDecision.model_validate(json.loads(task["decision"]))
-    except ValueError:
-        return None
-
-
-def dispatch_scope_current(account, message, task, scope, store: Store) -> bool:
-    # A changed role may also require reserving different directories. Only
-    # dispatch the same scope that was checked by the queue.
-    return (scope_current(account, message, task, store)
-            and (scope.reason_code != "configured" or execution_scope(account, message, store) == scope))
 
 
 def write_paths(account, decision: ResourceDecision) -> list[str]:
@@ -549,7 +525,8 @@ class Bridge:
             self.store.close_inbox(seq, "identity_denied", failure=("dispatch", "rejected", "access_denied"))
             return
         self.store.accept(seq, message, scope, self.config.opencode.default_model, parent["id"] if parent else None,
-                          write_paths(account, scope), target_scope(account, scope), images=images)
+                          write_paths(account, scope), target_scope(account, scope), images=images,
+                          parallel_paths=parallel_paths(account, scope))
 
     async def inbound_loop(self, account, *, control: bool = False):
         while True:
@@ -630,7 +607,12 @@ class Bridge:
             return
         self.store.inbound_step(task["seq"], "dispatch", "running")
         session_id, prompt_id = task["session_id"], task["prompt_id"]
-        message = InboundMessage(**json.loads(task["payload"]))
+        message = stored_message(task)
+        if message is None:
+            log.warning("任务派发拒绝 task=%s reason=invalid_payload", task_id)
+            self.store.finish(task, "failed", f"{task_id} 的任务记录无效。", notify=False,
+                              dispatch_rejection="invalid_payload")
+            return
         decision = stored_decision(task)
         if decision is None or not dispatch_scope_current(account, message, task, decision, self.store):
             self.store.finish(task, "failed", f"{task_id} 的授权已变更。", notify=admitted(account, message, self.store),

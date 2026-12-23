@@ -4,6 +4,7 @@ import {
   DELIVERY_KIND_LABELS,
   DELIVERY_STATUS_TAGS,
   OUTCOME_TAGS,
+  QUEUE_STATE_TAGS,
   TASK_STATE_TAGS,
   channelLabel,
   chatTypeLabel,
@@ -27,6 +28,11 @@ export function ConnectionTag({ connection }: { connection: string }) {
 
 export function TaskStateTag({ state }: { state: string }) {
   return <SpecTag spec={TASK_STATE_TAGS[state]} fallback={state} />;
+}
+
+/** Bot → 任务队列 的状态：queued 读作「队列中」；其余状态沿用任务状态标签。 */
+export function QueueStateTag({ state }: { state: string }) {
+  return <SpecTag spec={QUEUE_STATE_TAGS[state] ?? TASK_STATE_TAGS[state]} fallback={state} />;
 }
 
 export function DeliveryTag({ kind, status }: { kind: string; status: string }) {

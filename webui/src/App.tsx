@@ -12,6 +12,7 @@ const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m
 const ReviewersPage = lazy(() => import('./pages/ReviewersPage').then((m) => ({ default: m.ReviewersPage })));
 const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
 const InboundPage = lazy(() => import('./pages/InboundPage').then((m) => ({ default: m.InboundPage })));
+const TaskQueuePage = lazy(() => import('./pages/TaskQueuePage').then((m) => ({ default: m.TaskQueuePage })));
 const SessionsPage = lazy(() => import('./pages/SessionsPage').then((m) => ({ default: m.SessionsPage })));
 const ImUsersPage = lazy(() => import('./pages/ImUsersPage').then((m) => ({ default: m.ImUsersPage })));
 const AttachmentsPage = lazy(() => import('./pages/AttachmentsPage').then((m) => ({ default: m.AttachmentsPage })));
@@ -67,6 +68,7 @@ export function App() {
     reviewers: <ReviewersPage />,
     reviews: <ReviewsPage />,
     inbound: <InboundPage />,
+    'task-queue': <TaskQueuePage />,
     sessions: <SessionsPage />,
     'im-users': <ImUsersPage />,
     attachments: <AttachmentsPage />,

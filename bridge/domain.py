@@ -24,6 +24,7 @@ class PathResource(StrictModel):
     description: str
     path: str
     modes: Annotated[list[Literal["read", "write"]], Field(min_length=1, max_length=2)]
+    concurrency: Literal["parallel", "exclusive"] = "exclusive"
 
 
 class ToolResource(StrictModel):

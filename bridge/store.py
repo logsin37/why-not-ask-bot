@@ -1,7 +1,9 @@
 import hashlib
 import json
+import logging
 import sqlite3
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -11,8 +13,14 @@ from .attachments import AttachmentRejected
 from .domain import TASK_STATES, Account, InboundMessage, RoleBinding
 from .identity import ImProfile
 from .policy import ResourceDecision
+from .schedule import (
+    dispatch_scope_current, first_conflict, parallel_paths as resource_parallel_paths, stored_decision, stored_message,
+)
 
-SCHEMA = """
+log = logging.getLogger(__name__)
+ACTIVE_TASKS = "state IN ('running','cancelling','uncertain')"
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY, channel TEXT NOT NULL, bot_id TEXT NOT NULL,
     UNIQUE(channel, bot_id)
@@ -71,12 +79,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     sender_id TEXT NOT NULL, decision TEXT NOT NULL, model TEXT NOT NULL,
     prompt_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL REFERENCES chats(session_id),
     parent_id TEXT REFERENCES tasks(id), request_text TEXT NOT NULL, target_scope TEXT NOT NULL, write_paths TEXT NOT NULL,
+    parallel_paths TEXT,
     state TEXT NOT NULL DEFAULT 'queued', submitted INTEGER NOT NULL DEFAULT 0,
     result TEXT, detail TEXT, FOREIGN KEY(account_id, chat_type, chat_id)
         REFERENCES chats(account_id, chat_type, chat_id)
 );
 CREATE INDEX IF NOT EXISTS tasks_chat ON tasks(account_id, chat_type, chat_id, state, seq);
 CREATE INDEX IF NOT EXISTS tasks_session ON tasks(session_id, seq);
+CREATE INDEX IF NOT EXISTS tasks_active ON tasks(account_id, seq) WHERE {ACTIVE_TASKS};
+CREATE INDEX IF NOT EXISTS tasks_queued ON tasks(account_id, session_id, seq) WHERE state='queued';
 CREATE TABLE IF NOT EXISTS outbox (
     seq INTEGER PRIMARY KEY, inbox_seq INTEGER NOT NULL REFERENCES inbox(seq),
     kind TEXT NOT NULL, task_id TEXT REFERENCES tasks(id), text TEXT NOT NULL,
@@ -120,6 +131,52 @@ def role_binding(grant_json: str) -> RoleBinding:
     return RoleBinding(role=None)
 
 
+def queue_blockers(connection: sqlite3.Connection, task_id: str) -> list[dict]:
+    """Report the same session and path reservations used by the scheduler.
+
+    Read-only admin connections can inspect an old database before worker migration.
+    """
+    cursor = connection.cursor()
+    cursor.row_factory = sqlite3.Row
+    candidate = cursor.execute("SELECT * FROM tasks WHERE id=? AND state='queued'", (task_id,)).fetchone()
+    if candidate is None:
+        return []
+    legacy = "parallel_paths" not in candidate.keys()
+    preceding = _earlier_queued(cursor, candidate).fetchall()
+    active = _active_reservations(cursor, legacy=legacy)
+    return list(_blocking_entries(candidate, sorted(preceding + active, key=lambda row: row["seq"])))
+
+
+def _earlier_queued(cursor: sqlite3.Cursor, candidate: sqlite3.Row) -> sqlite3.Cursor:
+    return cursor.execute("""
+        SELECT id,seq,session_id,state FROM tasks
+        WHERE account_id=? AND session_id=? AND state='queued' AND seq<?
+    """, (candidate["account_id"], candidate["session_id"], candidate["seq"]))
+
+
+def _active_reservations(cursor: sqlite3.Cursor, *, legacy: bool = False) -> list[sqlite3.Row]:
+    parallel_column = "NULL AS parallel_paths" if legacy else "parallel_paths"
+    return cursor.execute(f"""
+        SELECT id,seq,session_id,state,write_paths,{parallel_column} FROM tasks WHERE {ACTIVE_TASKS}
+    """).fetchall()
+
+
+def _blocking_entries(candidate: sqlite3.Row, others: Iterable[sqlite3.Row]) -> Iterator[dict]:
+    candidate_paths = json.loads(candidate["write_paths"])
+    parallel = candidate["parallel_paths"] if "parallel_paths" in candidate.keys() else None
+    candidate_parallel = json.loads(parallel) if parallel is not None else None
+    for other in others:
+        entry = {"task_id": other["id"], "state": other["state"]}
+        if other["session_id"] == candidate["session_id"]:
+            yield {"kind": "session", **entry, "path": None, "blocking_path": None}
+        elif candidate_paths:
+            parallel = other["parallel_paths"]
+            other_parallel = json.loads(parallel) if parallel is not None else None
+            conflict = first_conflict(candidate_paths, candidate_parallel, json.loads(other["write_paths"]), other_parallel)
+            if conflict:
+                yield {"kind": "path", **entry, "path": conflict[0], "blocking_path": conflict[1]}
+
+
 # /任务、/结果 回复里附件各状态的名称； uploading 与 pending 同为待投递。
 ATTACHMENT_SUMMARY = {"sent": "已投递", "pending": "待投递", "uploading": "待投递", "sending": "发送中",
                       "cancelled": "已取消", "failed": "发送失败", "unconfirmed": "发送未确认"}
@@ -156,6 +213,9 @@ class Store:
         if "stop" not in {row[1] for row in self.db.execute("PRAGMA table_info(attachments)")}:
             with self.db:
                 self.db.execute("ALTER TABLE attachments ADD COLUMN stop INTEGER NOT NULL DEFAULT 0")
+        if "parallel_paths" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
+            with self.db:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN parallel_paths TEXT")
 
     def close(self):
         self.db.close()
@@ -184,6 +244,8 @@ class Store:
                         detail='服务重启时发送中断，实际送达状态不明，未重发', updated_at=?
                     WHERE status='sending'
                 """, (now,))
+        if recover:
+            self._refresh_queued_schedule(accounts)
 
     def access_override(self, account_id: str, scope: str, external_id: str) -> RoleBinding | None:
         row = self.db.execute("""
@@ -366,7 +428,8 @@ class Store:
                 self._inbound_step(seq, *failure)
 
     def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
-               write_paths: list[str], target_scope: dict, *, images: list[str] | None = None):
+               write_paths: list[str], target_scope: dict, *, images: list[str] | None = None,
+               parallel_paths: list[str] | None = None):
         chat_key = hashlib.sha256(json.dumps(message.chat, ensure_ascii=False).encode()).hexdigest()
         with self.db:
             row = self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=? AND processed=0", (seq,))
@@ -378,11 +441,12 @@ class Store:
             """, (*message.chat, chat_key, "ses" + uuid4().hex, uuid4().hex))
             chat = self.chat(message.chat)
             self.db.execute("""
-                INSERT INTO tasks(seq,id,account_id,chat_type,chat_id,sender_id,decision,model,prompt_id,session_id,parent_id,request_text,target_scope,write_paths)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                INSERT INTO tasks(seq,id,account_id,chat_type,chat_id,sender_id,decision,model,prompt_id,session_id,parent_id,request_text,target_scope,write_paths,parallel_paths)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (seq, task_id, *message.chat, message.sender_id, decision.model_dump_json(), model,
                   "msg_" + uuid4().hex, chat["session_id"], parent_id, message.text,
-                  json.dumps(target_scope, ensure_ascii=False), json.dumps(write_paths)))
+                  json.dumps(target_scope, ensure_ascii=False), json.dumps(write_paths),
+                  json.dumps(parallel_paths, ensure_ascii=False) if parallel_paths is not None else None))
             self.db.execute("DELETE FROM inbound_steps WHERE inbox_seq=? AND step='dispatch' AND status='running'", (seq,))
             if images:
                 self.db.execute("""
@@ -436,26 +500,52 @@ class Store:
               AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.seq=i.seq)
         """, (*message.chat, task_id, message.sender_id, delegate)).fetchone()
 
-    def runnable(self, account_id: str, task_id: str | None = None):
-        return self.db.execute("""
+    def _refresh_queued_schedule(self, accounts: list[Account]) -> None:
+        # Running tasks without a submit have already been moved back to queued.
+        by_id = {account.id: account for account in accounts}
+        tasks = self.db.execute("""
             SELECT t.*,i.payload FROM tasks t JOIN inbox i USING(seq)
-            WHERE t.account_id=? AND (? IS NULL OR t.id=?) AND t.state='queued' AND NOT EXISTS (
-                SELECT 1 FROM tasks s WHERE s.session_id=t.session_id AND (
-                    s.state IN ('running','cancelling','uncertain') OR (s.state='queued' AND s.seq<t.seq)
-                )
-            ) AND NOT EXISTS (
-                SELECT 1 FROM tasks s, json_each(s.write_paths) a, json_each(t.write_paths) b
-                WHERE s.state IN ('running','cancelling','uncertain') AND (
-                    a.value=b.value OR substr(a.value,1,length(b.value)+1)=b.value||'/'
-                    OR substr(b.value,1,length(a.value)+1)=a.value||'/'
-                )
+            WHERE t.state='queued' ORDER BY t.seq
+        """).fetchall()
+        with self.db:
+            for task in tasks:
+                account = by_id.get(task["account_id"])
+                if account is None:
+                    continue
+                message, decision = stored_message(task), stored_decision(task)
+                if message is None:
+                    reason = "invalid_payload"
+                elif decision is None:
+                    reason = "invalid_decision"
+                elif not dispatch_scope_current(account, message, task, decision, self):
+                    reason = "scope_changed_or_invalid"
+                else:
+                    paths = resource_parallel_paths(account, decision)
+                    self.db.execute("UPDATE tasks SET parallel_paths=? WHERE id=? AND state='queued'",
+                                    (json.dumps(paths, ensure_ascii=False), task["id"]))
+                    continue
+                log.warning("跳过队列预约重算，保留原预约 task=%s reason=%s", task["id"], reason)
+
+    def runnable(self, account_id: str, task_id: str | None = None):
+        cursor = self.db.cursor()
+        id_filter = "AND t.id=?" if task_id is not None else ""
+        args = (account_id, task_id) if task_id is not None else (account_id,)
+        candidates = cursor.execute(f"""
+            SELECT t.*,i.payload FROM tasks t JOIN inbox i USING(seq)
+            WHERE t.account_id=? AND t.state='queued' {id_filter} AND NOT EXISTS (
+                SELECT 1 FROM tasks s WHERE s.account_id=t.account_id AND s.session_id=t.session_id
+                AND s.state='queued' AND s.seq<t.seq
             ) ORDER BY t.seq
-        """, (account_id, task_id, task_id)).fetchall()
+        """, args).fetchall()
+        if not candidates:
+            return []
+        active = _active_reservations(cursor)
+        return [task for task in candidates if next(_blocking_entries(task, active), None) is None]
 
     def recoverable(self, account_id: str):
-        return self.db.execute("""
+        return self.db.execute(f"""
             SELECT t.*,i.payload FROM tasks t JOIN inbox i USING(seq)
-            WHERE t.account_id=? AND t.state IN ('running','cancelling','uncertain') ORDER BY t.seq
+            WHERE t.account_id=? AND {ACTIVE_TASKS} ORDER BY t.seq
         """, (account_id,)).fetchall()
 
     def prior_scope(self, task):

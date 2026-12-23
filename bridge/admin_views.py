@@ -9,6 +9,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import admin_queue
 from .admin_attachments import AttachmentFiles, attachment_filters
 from .admin_records import MAX_PAGE_SIZE, Records, REVIEW_OUTCOMES
 from .inbound_records import INBOUND_STATUSES, INBOUND_TYPES
@@ -210,6 +211,18 @@ def register_views(app, manager, error_message):
         return await asyncio.to_thread(records.session, request.match_info["id"], page, size,
                                        data_root=data_root, accounts=accounts)
 
+    async def task_queue(request):
+        page, size = pagination(request)
+        return await asyncio.to_thread(records.task_queue, page, size, accounts=session_config()[1],
+                                       **admin_queue.queue_filters(request))
+
+    async def task_queue_entry(request):
+        # 运行态（Bridge、Bot、执行槽）在事件循环线程上取快照，再交给工作线程读状态库。
+        _, accounts = session_config()
+        snapshot = admin_queue.runtime_state(manager, accounts)
+        return await asyncio.to_thread(records.task_queue_entry, request.match_info["id"], runtime=snapshot,
+                                       accounts=accounts)
+
     async def settings(_):
         settings = config()
         data = settings.model_dump(mode="json")
@@ -246,6 +259,7 @@ def register_views(app, manager, error_message):
                           ("reviews", reviews), (r"reviews/{id:[0-9]{1,19}}", review),
                           ("inbound", inbound),
                           ("sessions", sessions), ("sessions/{id}", session), ("im-users", im_users),
+                          ("task-queue", task_queue), ("task-queue/{id}", task_queue_entry),
                           ("attachments", attachments),
                           (r"attachments/{id:a-[0-9a-f]+}/{kind:preview|download}", attachment_file),
                           ("system-settings", settings)):

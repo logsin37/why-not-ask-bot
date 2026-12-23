@@ -1,4 +1,4 @@
-import type { AttachmentStatus, Connection, Outcome, PreviewKind } from './types';
+import type { AttachmentStatus, Connection, Outcome, PreviewKind, QueueBlockerKind, QueueReason } from './types';
 
 export interface TagSpec {
   text: string;
@@ -50,6 +50,55 @@ export const TASK_STATE_TAGS: Record<string, TagSpec> = {
   failed: { text: '执行失败', color: 'error' },
   cancelled: { text: '已取消', color: 'default' },
 };
+
+/** Bot → 任务队列 uses 队列中 for queued; cancelling / uncertain only appear on blocking tasks. */
+export const QUEUE_STATE_TAGS: Record<string, TagSpec> = {
+  queued: { text: '队列中', color: 'default', hint: '已受理，等待派发；点击查看排队原因' },
+  running: { text: '执行中', color: 'processing' },
+  cancelling: TASK_STATE_TAGS.cancelling,
+  uncertain: TASK_STATE_TAGS.uncertain,
+};
+
+export const QUEUE_STATE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'queued', label: '队列中' },
+  { value: 'running', label: '执行中' },
+];
+
+export const QUEUE_BLOCKER_KIND_LABELS: Record<QueueBlockerKind, string> = {
+  session: '同会话前序任务',
+  path: '路径冲突',
+};
+
+export interface QueueReasonSpec {
+  title: string;
+  description: string;
+  alert: 'info' | 'warning' | 'error';
+}
+
+export const QUEUE_REASONS: Record<QueueReason, QueueReasonSpec> = {
+  bridge_stopped: { title: 'Bridge 未运行', description: '桥接后台没有运行，没有调度循环派发任务。', alert: 'warning' },
+  bot_disabled: { title: 'Bot 未启用', description: '这个 Bot 在运行配置里没有启用，它的排队任务不会被派发。', alert: 'warning' },
+  session_blocked: { title: '等待同会话前序任务', description: '同一会话的任务按提交顺序执行，前面的任务结束后才会轮到它。', alert: 'info' },
+  path_blocked: { title: '路径冲突', description: '它与阻塞任务的访问路径重叠，且至少一方独占；阻塞任务结束前不会派发。', alert: 'info' },
+  slots_full: { title: '并发槽已满', description: '执行槽都在使用中，等待有空闲槽位。', alert: 'info' },
+  waiting_schedule: { title: '等待调度', description: '没有发现阻塞任务，调度循环下一轮会派发。', alert: 'info' },
+  unknown: { title: '暂无法判断', description: '现有信息不足以确定排队原因。', alert: 'info' },
+};
+
+export type PathSchedule = 'readonly' | 'parallel' | 'exclusive';
+
+/** 路径资源的调度语义，与桥接调度一致：访问路径重叠的两个任务，只要有一方不是可并发就会串行。 */
+export const PATH_SCHEDULE_TAGS: Record<PathSchedule, TagSpec> = {
+  readonly: { text: '只读可并发', color: 'success', hint: '只读路径不要求独占，与其他任务重叠时可以并发' },
+  parallel: { text: '允许并发', color: 'success', hint: '可写路径已设为 concurrency: parallel，与其他任务重叠时可以并发' },
+  exclusive: { text: '独占写入', color: 'warning', hint: '可写路径按独占调度，与其他任务的重叠路径串行执行' },
+};
+
+/** 只读路径一律可并发；可写路径看 concurrency，缺省或 exclusive 都是独占。 */
+export function pathSchedule(modes: readonly string[], concurrency: unknown): PathSchedule {
+  if (!modes.includes('write')) return 'readonly';
+  return concurrency === 'parallel' ? 'parallel' : 'exclusive';
+}
 
 export const DELIVERY_STATUS_TAGS: Record<string, TagSpec> = {
   pending: { text: '待发送', color: 'default' },
@@ -156,6 +205,7 @@ export const FIELD_LABELS: Record<string, string> = {
   type: '类型',
   description: '说明',
   path: '路径',
+  concurrency: '并发策略',
   modes: '权限模式',
   action: '动作',
   pattern: '匹配规则',

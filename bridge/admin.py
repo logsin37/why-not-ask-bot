@@ -84,6 +84,8 @@ class Manager:
         self.worker_stop = asyncio.Event()
         self.channels = {}
         self.error = ""
+        # 运行中的 Bridge 引用，只供管理台读取执行槽等运行态；随 worker 退出在 run() 的 finally 里清理。
+        self.bridge = None
 
     def raw(self):
         if self.path.exists():
@@ -124,6 +126,7 @@ class Manager:
                     store.register(config.accounts)
                     async with bridge_runtime(config, store, key, bot_secrets) as (bridge, channels):
                         self.channels = channels
+                        self.bridge = bridge
                         ready.set_result(None)
                         await bridge.run(channels, self.worker_stop)
                 finally:
@@ -136,6 +139,7 @@ class Manager:
                 log.error("桥接后台停止：%s", self.error)
         finally:
             self.channels = {}
+            self.bridge = None
             self.worker = None
 
     async def stop(self):
@@ -221,7 +225,8 @@ def application(manager, token, config: AdminConfig):
 
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
-    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments", "/settings"):
+    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments", "/settings",
+                  "/task-queue"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
     return app

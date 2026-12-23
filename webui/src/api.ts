@@ -21,6 +21,9 @@ import type {
   SessionFilter,
   SessionRow,
   SystemSettings,
+  TaskQueueDetail,
+  TaskQueueFilter,
+  TaskQueueRow,
 } from './types';
 import type { AuthState } from './auth';
 
@@ -192,6 +195,10 @@ export const api = {
   review: (id: number | string, options?: RequestOptions) => request<ReviewDetail>(`/reviews/${segment(id)}`, options),
   session: (id: string, query: PageQuery, options?: RequestOptions) =>
     request<SessionDetail>(`/sessions/${segment(id)}`, { ...options, query }),
+  taskQueue: (query: PageQuery & TaskQueueFilter, options?: RequestOptions) =>
+    request<Page<TaskQueueRow>>('/task-queue', { ...options, query }),
+  taskQueueEntry: (id: string, options?: RequestOptions) =>
+    request<TaskQueueDetail>(`/task-queue/${segment(id)}`, options),
   recordFilters: (options?: RequestOptions) => request<RecordFilters>('/record-filters', options),
   systemSettings: (options?: RequestOptions) => request<SystemSettings>('/system-settings', options),
 };

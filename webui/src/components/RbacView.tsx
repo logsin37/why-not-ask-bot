@@ -2,7 +2,7 @@ import { Alert, Descriptions, Empty, Flex, Space, Table, Tag, Typography } from 
 import type { Columns } from '../types';
 import type { ReactNode } from 'react';
 import { isPlainObject } from '../format';
-import { RESOURCE_KIND_LABELS } from '../labels';
+import { PATH_SCHEDULE_TAGS, RESOURCE_KIND_LABELS, pathSchedule } from '../labels';
 import { DESCRIPTION_STYLES } from './ConfigView';
 import { JsonBlock, JsonValue } from './JsonView';
 
@@ -42,15 +42,19 @@ function isAccessShape(value: Record<string, unknown>): boolean {
 
 function resourceRule(kind: string, raw: Record<string, unknown>): ReactNode {
   switch (kind) {
-    case 'path':
+    case 'path': {
+      const modes = readStrings(raw.modes);
+      const schedule = PATH_SCHEDULE_TAGS[pathSchedule(modes, raw.concurrency)];
       return (
         <Space wrap size={[4, 4]}>
           <Text style={{ wordBreak: 'break-all' }}>{readText(raw.path) || '—'}</Text>
-          {readStrings(raw.modes).map((mode) => (
+          {modes.map((mode) => (
             <Tag key={mode}>{mode === 'read' ? '读取' : mode === 'write' ? '写入' : mode}</Tag>
           ))}
+          <Tag color={schedule.color} title={`调度：${schedule.hint}`}>{schedule.text}</Tag>
         </Space>
       );
+    }
     case 'tool':
       return (
         <Space wrap size={[4, 4]}>

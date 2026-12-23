@@ -62,11 +62,12 @@ accounts:
           description: "读取和写入本机代码目录"
           path: "~/code/projects"
           modes: ["read", "write"]
+          concurrency: "exclusive" # 默认 exclusive；parallel 允许与其他 parallel 或只读路径并行。
         agents-files:
           kind: "path"
           description: "只读查看 Agent 资料，加载 Skill 另需对应资源"
           path: "~/.agents"
-          modes: ["read"]
+          modes: ["read"] # 只读资源不独占；与独占写入或 Shell 工作目录仍互斥。
         system-temp-files:
           kind: "path"
           description: "读取和写入系统临时文件"
