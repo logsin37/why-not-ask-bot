@@ -269,6 +269,53 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
     asyncio.run(scenario())
 
 
+def test_inbound_api_task_command_filter_keeps_chat_type(tmp_path):
+    from test_admin_records import add_account, add_message
+
+    home = tmp_path.resolve()
+    manager = admin.Manager(home)
+    manager.path.write_text(json.dumps({
+        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
+                      "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
+        "classifier": {"api_key": "fixture-key"},
+    }), encoding="utf-8")
+    db_path = state_directory(home) / "bridge.sqlite"
+    with closing(Store(db_path)) as store, store.db:
+        add_account(store, "wecom-a")
+        for seq, chat_type, chat_id, payload, reason in (
+            (1, "group", "group-1", {"task_command": True, "text": "/任务 t-0000000000000001"}, "query"),
+            (2, "single", "user-1", {"task_command": True, "text": "/结果 t-0000000000000001"}, "query"),
+            (3, "group", "group-1", {"text": "/继续 t-0000000000000001 新要求"}, "accepted"),
+            (4, "single", "user-1", {"text": "普通会话"}, "review_blocked"),
+        ):
+            add_message(store, seq, "wecom-a", 1_800_000_000 + seq, chat_type=chat_type, chat_id=chat_id,
+                        payload=json.dumps(payload, ensure_ascii=False))
+            store.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=?", (reason, seq))
+            store.db.execute("INSERT INTO inbound_steps VALUES (?,?,?,NULL)", (seq, "identity", "success"))
+            store.db.execute("INSERT INTO outbox(inbox_seq,kind,text,reply_ref,status) VALUES (?,'reply','ok',NULL,'sent')", (seq,))
+        for seq in (1, 2):
+            store.db.execute("INSERT INTO inbound_steps VALUES (?,?,?,NULL)", (seq, "command_parse", "success"))
+            store.db.execute("INSERT INTO inbound_steps VALUES (?,?,?,NULL)", (seq, "command_execute", "success"))
+
+    headers = {"Authorization": "Bearer fixture-token"}
+
+    async def scenario():
+        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
+            commands = await (await browser.get("/api/inbound?type=task_command", headers=headers)).json()
+            assert [item["seq"] for item in commands["items"]] == [2, 1]
+            group = await (await browser.get(
+                "/api/inbound?type=task_command&chat_type=group", headers=headers)).json()
+            assert [item["seq"] for item in group["items"]] == [1]
+            single = await (await browser.get(
+                "/api/inbound?type=task_command&chat_type=single", headers=headers)).json()
+            assert [item["seq"] for item in single["items"]] == [2]
+            conversations = await (await browser.get(
+                "/api/inbound?type=conversation", headers=headers)).json()
+            assert [item["seq"] for item in conversations["items"]] == [4, 3]
+
+    asyncio.run(scenario())
+
+
 def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
     class OpenCode:
         async def inspect(self):

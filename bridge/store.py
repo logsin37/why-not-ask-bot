@@ -192,6 +192,10 @@ ATTACHMENT_DETAIL = {
 }
 
 
+# 控制命令（/任务、/结果、/取消）执行完成的入站节点结果；解析节点 command_parse 见 command_executing。
+COMMAND_EXECUTED = ("command_execute", "success", None)
+
+
 def attachment_stop_text(stopped: int, sending: int) -> str:
     """/取消 回复里关于附件的一句：确定停下的件数与仍在发送、保留实际结果的件数分开说明。"""
     parts = []
@@ -295,9 +299,13 @@ class Store:
             payload.pop("message_type")
         if not message.binding:
             payload.pop("binding")
+        if not message.task_command:
+            payload.pop("task_command")  # Keep the existing payload format for ordinary messages.
         if rejection:
             # Rejected callbacks are records only: no text, quotes, reply token or media credentials.
             payload = {"message_type": message.message_type}
+            if message.task_command and not message.callback_rejection:
+                payload["task_command"] = True  # 准入拒绝只保留命令分类，不留正文。
         with self.db:
             row = self.db.execute("""
                 INSERT INTO inbox(account_id,message_id,chat_type,chat_id,payload,received,processed,reason)
@@ -322,6 +330,19 @@ class Store:
     def inbound_step(self, seq: int, step: str, status: str, detail: str | None = None):
         with self.db:
             self._inbound_step(seq, step, status, detail)
+
+    def command_executing(self, seq: int) -> None:
+        """控制命令的格式与参数校验通过、开始执行：解析结果与执行中标记在同一事务写入。
+
+        只对尚未处理的入站生效，已完成的记录不会被再次改写成执行中。执行期间抛出的异常由 fail_inbound
+        记在正在执行的 command_execute 上；结束时各处理路径在关闭入站的同一事务把 command_execute 改成
+        最终结果（COMMAND_EXECUTED 或拒绝）。
+        """
+        with self.db:
+            if not self.db.execute("SELECT 1 FROM inbox WHERE seq=? AND processed=0", (seq,)).fetchone():
+                return
+            self._inbound_step(seq, "command_parse", "success")
+            self._inbound_step(seq, "command_execute", "running")
 
     def fail_inbound(self, seq: int, error: str):
         step = self.db.execute(
@@ -414,7 +435,9 @@ class Store:
             self._reserve_task(seq, message)
 
     def close_inbox(self, seq: int, reason: str, response: str | None = None, reply_ref: str | None = None,
-                    task_id: str | None = None, *, failure: tuple[str, str, str] | None = None):
+                    task_id: str | None = None, *, failure: tuple[str, str, str] | None = None,
+                    steps: Iterable[tuple[str, str, str | None]] = ()):
+        """steps 是随入站关闭在同一事务写入的节点结果（如命令执行成功），与 failure 的三元组同形。"""
         with self.db:
             row = self.db.execute("UPDATE inbox SET processed=1, reason=? WHERE seq=? AND processed=0", (reason, seq))
             if not row.rowcount:
@@ -426,6 +449,8 @@ class Store:
                 self._outbox(seq, "reply", response, reply_ref, task_id)
             if failure:
                 self._inbound_step(seq, *failure)
+            for step in steps:
+                self._inbound_step(seq, *step)
 
     def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
                write_paths: list[str], target_scope: dict, *, images: list[str] | None = None,
@@ -609,6 +634,7 @@ class Store:
                     delivery = self._cancel_delivery(task["seq"], "reply")
                     response = f"{task['id']} 已结束。" + (delivery or "没有待发送的通知。")
             self.db.execute("UPDATE inbox SET processed=1, reason='cancel' WHERE seq=?", (seq,))
+            self._inbound_step(seq, *COMMAND_EXECUTED)
             self._outbox(seq, "reply", response, message.reply_ref)
         return stopped
 
@@ -658,6 +684,7 @@ class Store:
                 stopped, sending = self._cancel_attachments(task["id"], ATTACHMENT_DETAIL["cancel"])
                 response += attachment_stop_text(stopped, sending)
         self.db.execute("UPDATE inbox SET processed=1, reason='cancel' WHERE seq=?", (seq,))
+        self._inbound_step(seq, *COMMAND_EXECUTED)
         self._outbox(seq, "reply", response, message.reply_ref)
         return state == "running" and not submitted
 

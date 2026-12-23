@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from bridge.admin_records import Records
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding, WeComIdentity
 from bridge.media import ImageError, ImageSizeError
@@ -129,6 +130,19 @@ def accepted_task(store, seq):
     ).fetchone()
     assert row is not None and row["task_id"]
     return row["task_id"]
+
+
+def inbox_payload(store, seq):
+    row = store.db.execute("SELECT payload FROM inbox WHERE seq=?", (seq,)).fetchone()
+    return json.loads(row["payload"])
+
+
+def confirm_reply(store, seq):
+    row = store.db.execute(
+        "SELECT seq FROM outbox WHERE inbox_seq=? AND kind='reply'", (seq,)
+    ).fetchone()
+    assert row is not None
+    assert store.delivery(row["seq"], "sent") == "sent"
 
 
 def task(store, task_id):
@@ -530,6 +544,189 @@ def test_task_commands_are_scoped_to_origin_account_and_chat(tmp_path):
             )
             assert reason(bridge.store, seq) == "query"
             assert "已取消" in outbox_text(bridge.store, seq)
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_task_command_flow_payload_type_filter_and_step_projection(tmp_path):
+    async def scenario():
+        alpha = make_account("alpha")
+        bridge = make_bridge(tmp_path, [alpha])
+        try:
+            normal_group = await admit(bridge, alpha, message(alpha, "normal-group"))
+            task_group = accepted_task(bridge.store, normal_group)
+            normal_single = await admit(
+                bridge, alpha, message(alpha, "normal-single", chat_id="user-1", chat_type="single")
+            )
+            task_single = accepted_task(bridge.store, normal_single)
+
+            query_group = await admit(
+                bridge, alpha, message(alpha, "query-group", f"/任务 {task_group}")
+            )
+            result_group = await admit(
+                bridge, alpha, message(alpha, "result-group", f"/结果 {task_group}")
+            )
+            cancel_single = await admit(
+                bridge, alpha,
+                message(alpha, "cancel-single", f"/取消 {task_single}", chat_id="user-1", chat_type="single"),
+            )
+            assert reason(bridge.store, cancel_single) == "cancel"
+            for seq in (query_group, result_group, cancel_single):
+                confirm_reply(bridge.store, seq)
+
+            parse_reject = await admit(
+                bridge, alpha, message(alpha, "parse-reject", "/任务")
+            )
+            missing = await admit(
+                bridge, alpha, message(alpha, "exec-missing", "/结果 t-0000000000000000")
+            )
+            denied = await admit(
+                bridge, alpha,
+                replace(message(alpha, "exec-denied", f"/取消 {task_group}"), sender_id="other-user"),
+            )
+            for seq in (parse_reject, missing, denied):
+                assert reason(bridge.store, seq) == "task_denied"
+                confirm_reply(bridge.store, seq)
+            assert task(bridge.store, task_group)["state"] == "queued"
+
+            pending_query = await admit(
+                bridge, alpha, message(alpha, "query-pending", f"/任务 {task_group}")
+            )
+            records = Records(tmp_path / "bridge.sqlite")
+
+            def by_seq(page):
+                return {item["seq"]: item for item in page["items"]}
+
+            pending = by_seq(records.inbound(1, 100))[pending_query]
+            pending_steps = {step["key"]: step for step in pending["steps"]}
+            assert pending["type"] == "task_command"
+            assert pending_steps["command_parse"]["status"] == "success"
+            assert pending_steps["command_execute"]["status"] == "success"
+            assert pending_steps.get("reply", {}).get("status") != "success"
+            confirm_reply(bridge.store, pending_query)
+
+            continued = await admit(
+                bridge, alpha, message(alpha, "continue-ok", f"/继续 {task_group} 继续整理")
+            )
+            assert reason(bridge.store, continued) == "accepted"
+            assert task(bridge.store, accepted_task(bridge.store, continued))["parent_id"] == task_group
+            rejected_continue = await admit(
+                bridge, alpha, message(alpha, "continue-rejected", f"/继续 {task_group}")
+            )
+            assert reason(bridge.store, rejected_continue) == "task_denied"
+            confirm_reply(bridge.store, rejected_continue)
+
+            class BlockedReviewer:
+                async def review(self, *args, **kwargs):
+                    return ReviewDecision(verdict="block", reason_code="other_policy")
+
+            reviewer = bridge.reviewer
+            bridge.reviewer = BlockedReviewer()
+            try:
+                blocked = await admit(
+                    bridge, alpha,
+                    message(alpha, "blocked-normal", "普通拒绝", chat_id="user-2", chat_type="single"),
+                )
+            finally:
+                bridge.reviewer = reviewer
+            assert reason(bridge.store, blocked) == "review_blocked"
+            confirm_reply(bridge.store, blocked)
+
+            command_seqs = {query_group, result_group, cancel_single, pending_query,
+                            parse_reject, missing, denied}
+            for seq in command_seqs:
+                assert inbox_payload(bridge.store, seq).get("task_command") is True
+            for seq in (normal_group, normal_single, continued, rejected_continue, blocked):
+                assert inbox_payload(bridge.store, seq).get("task_command") is not True
+
+            items = by_seq(records.inbound(1, 100))
+            assert {seq for seq, item in items.items() if item["type"] == "task_command"} == command_seqs
+            for seq in (normal_group, normal_single, continued, rejected_continue, blocked):
+                assert items[seq]["type"] == "conversation"
+
+            assert {item["seq"] for item in records.inbound(1, 100, type="task_command")["items"]} == command_seqs
+            group_commands = {query_group, result_group, parse_reject, missing, denied, pending_query}
+            assert {item["seq"] for item in records.inbound(
+                1, 100, type="task_command", chat_type="group")["items"]
+            } == group_commands
+            assert {item["seq"] for item in records.inbound(
+                1, 100, type="task_command", chat_type="single")["items"]
+            } == {cancel_single}
+            assert {item["seq"] for item in records.inbound(
+                1, 100, type="conversation", chat_type="single")["items"]
+            } == {normal_single, blocked}
+
+            command_keys = ["identity", "command_parse", "command_execute", "reply"]
+            for seq in (query_group, result_group, cancel_single, pending_query):
+                item = items[seq]
+                assert item["status"] == "completed"
+                assert [step["key"] for step in item["steps"]] == command_keys
+                assert [step["status"] for step in item["steps"]] == ["success"] * 4
+
+            parsed = items[parse_reject]
+            assert parsed["status"] == "rejected"
+            assert [step["key"] for step in parsed["steps"]] == ["identity", "command_parse", "reply"]
+            parsed_steps = {step["key"]: step for step in parsed["steps"]}
+            assert parsed_steps["identity"]["status"] == "success"
+            assert parsed_steps["command_parse"]["status"] == "rejected"
+            assert parsed_steps["reply"]["status"] == "success"
+
+            for seq in (missing, denied):
+                item = items[seq]
+                assert item["status"] == "rejected"
+                assert [step["key"] for step in item["steps"]] == command_keys
+                assert [step["status"] for step in item["steps"]] == [
+                    "success", "success", "rejected", "success",
+                ]
+
+            for seq in (continued, rejected_continue, normal_group, normal_single, blocked):
+                keys = {step["key"] for step in items[seq]["steps"]}
+                assert "command_parse" not in keys and "command_execute" not in keys
+            rejected = items[rejected_continue]
+            assert rejected["status"] == "rejected"
+            assert [step["key"] for step in rejected["steps"]] == [
+                "identity", "continue_validation", "reply",
+            ]
+            assert [step["status"] for step in rejected["steps"]] == ["success", "rejected", "success"]
+            assert {step["key"]: step["status"] for step in items[blocked]["steps"]}["review"] == "rejected"
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_running_task_cancel_command_completes_without_marking_target_cancelled(tmp_path):
+    async def scenario():
+        alpha = make_account("alpha")
+        bridge = make_bridge(tmp_path, [alpha])
+        try:
+            seq = await admit(bridge, alpha, message(alpha, "running-task"))
+            task_id = accepted_task(bridge.store, seq)
+            assert bridge.store.change(task_id, "queued", "running")
+            cancel_seq = await admit(bridge, alpha, message(alpha, "cancel-running", f"/取消 {task_id}"))
+            assert reason(bridge.store, cancel_seq) == "cancel"
+            assert bridge.store.state(task_id) == "cancelling"
+            assert "已请求取消" in outbox_text(bridge.store, cancel_seq)
+            confirm_reply(bridge.store, cancel_seq)
+
+            items = {
+                item["seq"]: item
+                for item in Records(tmp_path / "bridge.sqlite").inbound(1, 20)["items"]
+            }
+            command = items[cancel_seq]
+            assert command["type"] == "task_command"
+            assert command["status"] == "completed"
+            assert [step["key"] for step in command["steps"]] == [
+                "identity", "command_parse", "command_execute", "reply",
+            ]
+            assert [step["status"] for step in command["steps"]] == ["success"] * 4
+            assert inbox_payload(bridge.store, cancel_seq).get("task_command") is True
+            target = items[seq]
+            assert target["type"] == "conversation"
+            assert target["status"] == "cancelling"
+            assert bridge.store.state(task_id) == "cancelling"
         finally:
             bridge.store.close()
 

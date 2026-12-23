@@ -189,6 +189,8 @@ class InboundMessage:
     message_type: str | None = field(default=None, compare=False)
     callback_rejection: str | None = field(default=None, compare=False)
     binding: bool = field(default=False, compare=False)
+    # 入站时按 TASK_COMMAND 判定的控制命令（/任务、/结果、/取消）；只用于记录分类，不改变处理路径。
+    task_command: bool = field(default=False, compare=False)
 
     @property
     def chat(self) -> tuple[str, str, str]:

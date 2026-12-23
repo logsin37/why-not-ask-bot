@@ -84,7 +84,8 @@ export interface SessionRow {
   last_activity: number | null;
 }
 
-export type InboundType = 'conversation' | 'binding' | 'unknown';
+/** `/任务`, `/结果` and `/取消` are `task_command`; `/继续` starts a new delegation and stays `conversation`. */
+export type InboundType = 'conversation' | 'binding' | 'task_command' | 'unknown';
 export type InboundStatus = 'completed' | 'running' | 'cancelling' | 'cancelled' | 'rejected' | 'error';
 export type InboundStepStatus = 'wait' | 'success' | 'running' | 'cancelling' | 'cancelled' | 'rejected' | 'error';
 

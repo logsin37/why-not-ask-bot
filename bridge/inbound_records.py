@@ -1,7 +1,16 @@
 """Project the inbound flow from the inbox, review logs, tasks and delivery acknowledgements."""
 
-INBOUND_TYPES = ("conversation", "binding", "unknown")
+INBOUND_TYPES = ("conversation", "binding", "task_command", "unknown")
 INBOUND_STATUSES = ("completed", "running", "cancelling", "cancelled", "rejected", "error")
+# 节点的处理先后，各类型只用到其中一段：绑定 format→cli→verify→bind；任务命令 identity→command_parse→
+# command_execute→reply；会话 identity→（续接校验）→image→review→dispatch→harness→reply。command 是旧库
+# 的拒绝节点，排在取代它的新节点之后。
+STEP_ORDER = ("identity", "format", "cli", "verify", "bind", "continue_validation", "command_parse",
+              "command_execute", "command", "image", "review", "dispatch", "harness", "reply", "cancel", "unknown")
+
+
+def _step_order(key):
+    return STEP_ORDER.index(key) if key in STEP_ORDER else len(STEP_ORDER)
 
 CALLBACK_REJECTIONS = {
     "unsupported_type": "Bridge 不支持此企微消息类型。",
@@ -53,10 +62,14 @@ INBOUND_SELECT = f"""
            r.id AS review_id, r.outcome AS review_outcome, r.reason_code AS review_reason,
            r.http_status, r.finish_reason,
            o.status AS reply_status, o.attempts AS reply_attempts, dd.detail AS reply_detail,
+           -- 类型按无效回调、绑定、任务命令、会话依次判定。
+           -- 任务命令只以入站时写入的 payload.task_command 为准：没有标记的旧记录保持原分类，标记由一次性
+           -- 回填写入；应用不按 reason 或正文推断（task_denied 也用于 /继续）。
            CASE
              WHEN i.reason IN ('unsupported_type','group_image','invalid_callback','oversize_message','empty_message') THEN 'unknown'
              WHEN json_extract(i.payload, '$.binding') OR i.reason GLOB 'identity_*' AND i.reason != 'identity_denied'
                   OR EXISTS (SELECT 1 FROM inbound_steps s WHERE s.inbox_seq=i.seq AND s.step='format') THEN 'binding'
+             WHEN json_extract(i.payload, '$.task_command') THEN 'task_command'
              ELSE 'conversation'
            END AS type,
            CASE
@@ -156,16 +169,31 @@ class InboundFlow:
             self.infer("identity", "rejected", "access_denied" if reason == "identity_denied" else reason)
         elif row["task_state"] or (row["processed"] and reason != "cancelled"):
             self.infer("identity", "success")
+        # /继续 的格式、参数或续接目标被拒绝时 reason 是 task_denied。旧库把拒绝记为 command 节点：按续接校验
+        # 展示（字典键与节点自身的 key 一并改写，响应取 values）；回填后两个节点并存时只留新的，不重复展示。
         if reason == "task_denied":
-            self.infer("command", "rejected", reason)
-        elif reason in {"query", "cancel"}:
-            self.infer("command", "success")
+            legacy = self.steps.pop("command", None)
+            if legacy is not None and "continue_validation" not in self.steps:
+                self.steps["continue_validation"] = {**legacy, "key": "continue_validation"}
+            self.infer("continue_validation", "rejected", reason)
         if reason == "image_error":
             self.infer("image", "error", reason)
         elif row["has_images"] and (row["review_id"] or row["task_state"] or reason in {"review_error", "review_blocked"}):
             self.infer("image", "success")
         self.review()
         self.task()
+
+    def task_command(self):
+        row = self.row
+        reason = row["reason"]
+        if reason in {"access_denied", "identity_denied", "unregistered"}:
+            self.infer("identity", "rejected", "access_denied" if reason == "identity_denied" else reason)
+        elif row["processed"] and reason != "cancelled":
+            self.infer("identity", "success")
+        # 解析与执行节点只认落库的记录（历史记录由一次性回填写入），不从 reason 推断，也不补执行成功。
+        # 回填后的记录同时有旧的 command 拒绝节点和新的解析、执行节点：只展示新的。目标任务的状态不参与。
+        if "command_parse" in self.steps or "command_execute" in self.steps:
+            self.steps.pop("command", None)
 
     def binding(self):
         reason = self.row["reason"]
@@ -219,6 +247,8 @@ class InboundFlow:
         else:
             if row["type"] == "binding":
                 self.binding()
+            elif row["type"] == "task_command":
+                self.task_command()
             else:
                 self.conversation()
             self.reply()
@@ -228,4 +258,7 @@ class InboundFlow:
                 self.set("cancel", "cancelled", "任务在开始下一步前已取消。")
         fields = ("seq", "received", "message_id", "channel", "account_id", "chat_type", "chat_id",
                   "message_type", "task_id", "type", "status")
-        return {**{field: row[field] for field in fields}, "steps": list(self.steps.values())}
+        # 节点按处理先后输出：inbound_steps 按主键读出时是节点名的字母序，推断补出的节点又排在最后，
+        # 都不是流程顺序。不在 STEP_ORDER 里的键排在最后并保持原有相对顺序。
+        steps = sorted(self.steps.values(), key=lambda step: _step_order(step["key"]))
+        return {**{field: row[field] for field in fields}, "steps": steps}

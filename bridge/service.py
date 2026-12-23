@@ -21,7 +21,7 @@ from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing,
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
 from .schedule import dispatch_scope_current, parallel_paths, scope_current, stored_decision, stored_message, target_scope
 from .scope import CONTEXT_FILE, context_path, modified_at, publish
-from .store import Store
+from .store import COMMAND_EXECUTED, Store
 
 log = logging.getLogger(__name__)
 TASK_COMMAND = re.compile(r"/(任务|结果|取消|继续)(?:\s+(t-[0-9a-f]{16}))?(?:\s+([\s\S]+))?")
@@ -310,15 +310,18 @@ class Bridge:
         if message.callback_rejection:
             self.store.receive(message, rejection=message.callback_rejection)
             return False
-        if not admitted(account, message, self.store):
-            self.store.receive(message, rejection="access_denied")
-            return False
-        registered = self.registered(account, message)
-        if account.wecom_identity is not None:
-            # Freeze the gate result: a later userInit cannot release an earlier message.
-            message = replace(message, identity_registered=registered, binding=binding_name(message, registered) is not None)
+        # 分类与下面的路由用同一次匹配：只有 /任务、/结果、/取消 是控制命令，/继续 仍走完整会话预检。
         command = TASK_COMMAND.fullmatch(message.text.strip())
         control = command is not None and command[1] != "继续"
+        if not admitted(account, message, self.store):
+            self.store.receive(replace(message, task_command=control), rejection="access_denied")
+            return False
+        registered = self.registered(account, message)
+        frozen = {"task_command": control}
+        if account.wecom_identity is not None:
+            # Freeze the gate result: a later userInit cannot release an earlier message.
+            frozen.update(identity_registered=registered, binding=binding_name(message, registered) is not None)
+        message = replace(message, **frozen)
         task = (registered and not message.binding and not control
                 and (command is None or bool((command[2] or message.quoted_message_id) and (command[3] or message.has_images))))
         # 未登记者的普通消息只回登记引导，图片不进入附件队列。
@@ -411,18 +414,22 @@ class Bridge:
         parent = None
         if command:
             verb, reference, rest = command.groups()
+            # 控制命令记解析、执行两步；/继续 不是控制命令，它的格式或续接目标被拒绝时记续接校验。
+            stage = "command_parse" if control else "continue_validation"
             if message.has_images and verb != "继续":
                 reply = "任务查询和取消命令请用纯文本发送。"
                 self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
-                                       failure=("command", "rejected", reply))
+                                       failure=(stage, "rejected", reply))
                 return
             target = reference or message.quoted_message_id
             if not target or (verb == "继续") != bool(rest or message.has_images):
                 example = f"/{verb} 任务编号" + (" 新要求" if verb == "继续" else "")
                 reply = f"请单独发送：{example}（群聊先 @我）。"
                 self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
-                                       failure=("command", "rejected", reply))
+                                       failure=(stage, "rejected", reply))
                 return
+            if control:
+                self.store.command_executing(seq)
             lookup = {"by_message": reference is None, "delegate": message.sender_id in account.task_delegates}
             parent = self.store.task_for(message, target, **lookup)
             if parent is None and control:
@@ -440,14 +447,14 @@ class Bridge:
                             status = INTAKE_STAGE.get(intake["step"], "等待处理")
                         delivery = DELIVERY.get(intake["delivery"])
                         text = f"{intake['id']} {status}。" + (f"结果通知{delivery}。" if delivery else "")
-                        self.store.close_inbox(seq, "query", text, message.reply_ref)
+                        self.store.close_inbox(seq, "query", text, message.reply_ref, steps=(COMMAND_EXECUTED,))
                     return
             if parent and verb != "取消" and not self.task_scope_permitted(account, message, parent):
                 parent = None
             if parent is None:
                 reply = "找不到可操作的任务。请核对编号，并在原会话由任务发起人或获授权的代管人发送。"
                 self.store.close_inbox(seq, "task_denied", reply, message.reply_ref,
-                                       failure=("command", "rejected", reply))
+                                       failure=("command_execute" if control else "continue_validation", "rejected", reply))
                 return
             if verb == "取消":
                 if self.store.cancel(seq, message, parent):
@@ -463,7 +470,7 @@ class Bridge:
                 text += self.store.attachment_summary(parent["id"])  # 在册附件的简短统计；没有附件时为空
                 if parent["result"]:
                     text += "\n" + parent["result"]
-                self.store.close_inbox(seq, "query", text, message.reply_ref, parent["id"])
+                self.store.close_inbox(seq, "query", text, message.reply_ref, parent["id"], steps=(COMMAND_EXECUTED,))
                 return
             message = replace(message, text=rest or "")
         elif message.quoted_message_id:

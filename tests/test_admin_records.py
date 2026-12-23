@@ -471,6 +471,37 @@ def test_corrupt_database_raises_sqlite_error(tmp_path):
         records.sessions(1, 20)
 
 
+def test_old_inbox_command_rows_read_without_backfilling_task_command(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    payload = json.dumps({
+        "account_id": "alpha", "message_id": "msg-alpha-1", "chat_type": "group",
+        "chat_id": "group-1", "sender_id": "sender", "text": "/任务 t-0000000000000001",
+    }, ensure_ascii=False)
+    add_message(store, 1, "alpha", 10, chat_type="group", chat_id="group-1", payload=payload)
+    store.db.execute("UPDATE inbox SET processed=1, reason='query' WHERE seq=1")
+    store.db.execute("INSERT INTO outbox(inbox_seq,kind,text,reply_ref,status) VALUES (1,'reply','排队中。',NULL,'sent')")
+    store.inbound_step(1, "identity", "success")
+    store.inbound_step(1, "command", "success")
+    store.db.commit()
+    before = store.db.execute("SELECT payload FROM inbox WHERE seq=1").fetchone()[0]
+
+    records = Records(path)
+    item, = records.inbound(1, 10)["items"]
+    assert item["seq"] == 1
+    assert {step["key"]: step["status"] for step in item["steps"]} == {
+        "identity": "success", "command": "success", "reply": "success",
+    }
+    records.inbound(1, 10, type="task_command")
+    assert store.db.execute("SELECT payload FROM inbox WHERE seq=1").fetchone()[0] == before
+
+    repaired = json.loads(before)
+    repaired["task_command"] = True
+    store.db.execute("UPDATE inbox SET payload=? WHERE seq=1", (json.dumps(repaired, ensure_ascii=False),))
+    store.db.commit()
+    assert [row["seq"] for row in records.inbound(1, 10, type="task_command")["items"]] == [1]
+
+
 def test_old_database_without_review_calls_returns_empty_review_views(seeded_store):
     store, path = seeded_store
     store.db.execute("DROP TABLE review_payloads")

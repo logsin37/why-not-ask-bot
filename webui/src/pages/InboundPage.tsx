@@ -11,7 +11,7 @@ import { tablePagination, usePaging } from '../pagination';
 import type { Columns, InboundRow, InboundStatus, InboundStep, InboundStepStatus, InboundType } from '../types';
 import { useRecordFilters } from '../useFilterOptions';
 
-const TYPES: Record<InboundType, string> = { conversation: '会话', binding: '用户绑定', unknown: '未知' };
+const TYPES: Record<InboundType, string> = { conversation: '会话', binding: '用户绑定', task_command: '任务命令', unknown: '未知' };
 const STATUSES: Record<InboundStatus, { label: string; color: string }> = {
   completed: { label: '完成', color: 'green' },
   running: { label: '处理中', color: 'purple' },
@@ -30,23 +30,27 @@ const STEP_STATUS: Record<InboundStepStatus, { label: string; color: string }> =
   error: { label: '错误', color: '#d92d20' },
 };
 const STEP_TITLE: Record<string, string> = {
-  identity: '绑定检测', command: '任务命令', image: '图片处理', review: '安全预检',
-  dispatch: '任务下发', harness: 'Harness 执行', reply: '回送企微', cancel: '取消',
+  identity: '绑定检测', command_parse: '命令解析', command_execute: '命令执行', image: '图片处理', review: '安全预检',
+  dispatch: '任务下发', harness: 'Harness 执行', reply: '回送企微', cancel: '取消', continue_validation: '续接校验',
   format: '格式检测', cli: 'wecom-cli 调用', verify: '结果核验', bind: '用户绑定', unknown: '未知',
 };
 const FLOW: Record<InboundType, string[]> = {
   conversation: ['identity', 'image', 'review', 'dispatch', 'harness', 'reply'],
   binding: ['format', 'cli', 'verify', 'bind', 'reply'],
+  task_command: ['identity', 'command_parse', 'command_execute', 'reply'],
   unknown: ['unknown'],
 };
 
 type StepSelection = { row: InboundRow; step: InboundStep };
 
 function InboxSteps({ row, onDetail }: { row: InboundRow; onDetail: (detail: StepSelection) => void }) {
-  const keys = row.steps.some((step) => step.key === 'command')
-    ? ['identity', 'command', ...FLOW.conversation.slice(1)]
-    : [...FLOW[row.type]];
-  if (row.steps.some((step) => step.key === 'cancel')) keys.push('cancel');
+  const keys = [...FLOW[row.type]];
+  // /继续 仍是会话；续接校验失败时后端才给出 continue_validation，节点紧跟绑定检测。
+  if (row.type === 'conversation' && row.steps.some((step) => step.key === 'continue_validation')) {
+    keys.splice(keys.indexOf('identity') + 1, 0, 'continue_validation');
+  }
+  // 任务命令固定四步；通用的取消节点只补充到其他类型。
+  if (row.type !== 'task_command' && row.steps.some((step) => step.key === 'cancel')) keys.push('cancel');
   const steps = keys.map((key) => row.steps.find((step) => step.key === key) ?? { key, status: 'wait', detail: null } as const);
   return (
     <Steps
