@@ -237,7 +237,8 @@ def application(manager, token, config: AdminConfig):
                   "/task-queue"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
-    app.router.add_get("/logo-{size:(?:" + "|".join(map(str, LOGO_SIZES)) + r")}\.png", logo)
+    # aiohttp treats everything outside {} as literal text, so the suffix is a plain ".png".
+    app.router.add_get("/logo-{size:(?:" + "|".join(map(str, LOGO_SIZES)) + ")}.png", logo)
     return app
 
 

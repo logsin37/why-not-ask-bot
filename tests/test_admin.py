@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import struct
 import subprocess
 import sys
 from contextlib import asynccontextmanager, closing
@@ -151,6 +152,35 @@ def test_web_basic_auth_protects_page_and_api(tmp_path):
             run.mkdir()
             admin.atomic_write(run / "admin.json", lambda handle: json.dump({"port": browser.server.port, "auth": "basic"}, handle))
             assert await asyncio.to_thread(manager_url, tmp_path) == f"http://127.0.0.1:{browser.server.port}/"
+
+    asyncio.run(scenario())
+
+
+def test_logo_route_serves_published_sizes_behind_basic_auth(tmp_path):
+    manager = admin.Manager(tmp_path.resolve())
+    password = "fixture-password"
+    auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
+    raw = {"admin": {"port": 8765, "username": "bridge-user", "password": password,
+                     "public_origin": "https://bridge.example.test:8443"}, "accounts": []}
+    manager.path.write_text(json.dumps(raw), encoding="utf-8")
+
+    async def scenario():
+        app = admin.application(manager, "unused-token", manager.validate_config(manager.raw()).admin)
+        async with TestClient(TestServer(app)) as browser:
+            challenge = await browser.get("/logo-32.png")
+            assert challenge.status == 401 and challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
+            served = set()
+            for size in admin.LOGO_SIZES:
+                response = await browser.get(f"/logo-{size}.png", headers=auth_header)
+                assert response.status == 200 and response.content_type == "image/png"
+                body = await response.read()
+                assert body[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", body[16:24]) == (size, size)
+                assert body == (admin.ASSETS / f"logo-{size}.png").read_bytes()
+                served.add(body)
+            assert len(served) == len(admin.LOGO_SIZES)  # Every size branch serves its own image.
+            for name in ("logo-0.png", "logo-1.png", "logo-100.png", "logo-1024.png", "logo-032.png",
+                         "logo-32x.png", "logo-abc.png", "logo-32.PNG"):
+                assert (await browser.get("/" + name, headers=auth_header)).status == 404
 
     asyncio.run(scenario())
 
