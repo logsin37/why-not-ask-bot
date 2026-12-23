@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import time
 from collections.abc import Iterable, Iterator
@@ -117,7 +118,47 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE UNIQUE INDEX IF NOT EXISTS attachments_version ON attachments(task_id, path, sha256);
 CREATE INDEX IF NOT EXISTS attachments_task ON attachments(task_id, registered_at, id);
 CREATE INDEX IF NOT EXISTS attachments_due ON attachments(status, due);
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id INTEGER PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, task_type TEXT NOT NULL,
+    started_at REAL NOT NULL, finished_at REAL, detail_json TEXT,
+    status TEXT NOT NULL CHECK(status IN ('running','completed','error'))
+);
+CREATE INDEX IF NOT EXISTS scheduled_tasks_started ON scheduled_tasks(started_at DESC, id DESC);
 """
+
+# 定时任务执行记录（scheduled_tasks，每次执行一行）：详情 JSON 的上限。逐项列表由任务自己限量，这里再兜底。
+SCHEDULED_DETAIL_MAX_BYTES = 16 * 1024
+SCHEDULED_TEXT_MAX = 500
+# 上次运行遗留的执行中记录：进程已不在执行它，结果无从得知。
+SCHEDULED_INTERRUPTED = "服务重启时这项任务仍记为执行中，实际结果无法确认"
+
+
+def _bounded(value):
+    """详情里的长字符串截断、非有限浮点转成文字；其余结构原样递归。"""
+    if isinstance(value, str):
+        return value if len(value) <= SCHEDULED_TEXT_MAX else value[:SCHEDULED_TEXT_MAX] + "…"
+    if isinstance(value, dict):
+        return {str(key): _bounded(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_bounded(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def scheduled_detail(value) -> str | None:
+    """定时任务详情 -> 稳定的 JSON 文本：键排序、紧凑、长字符串截断。
+
+    超过字节上限时整体换成一段说明而不是截半截 JSON；无法序列化的值只留类型名，不写 repr（可能带路径）。
+    """
+    if value is None:
+        return None
+    text = json.dumps(_bounded(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      default=lambda item: type(item).__name__)
+    if len(text.encode()) > SCHEDULED_DETAIL_MAX_BYTES:
+        text = json.dumps({"truncated": True, "reason": "详情超过记录上限，未保存", "bytes": len(text.encode())},
+                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return text
 
 
 def role_binding(grant_json: str) -> RoleBinding:
@@ -248,6 +289,7 @@ class Store:
                         detail='服务重启时发送中断，实际送达状态不明，未重发', updated_at=?
                     WHERE status='sending'
                 """, (now,))
+                self._recover_scheduled_tasks(now)
         if recover:
             self._refresh_queued_schedule(accounts)
 
@@ -850,3 +892,39 @@ class Store:
     def delete_attachment(self, attachment_id: str) -> None:
         with self.db:
             self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+
+    # -------------------------------------------------------------- 定时任务 ----
+    def scheduled_task_start(self, task_type: str) -> str:
+        """定时任务开始执行：先记 running，结束后由 scheduled_task_finish 写最终状态和详情。"""
+        task_id = "st-" + uuid4().hex[:16]
+        with self.db:
+            self.db.execute("""
+                INSERT INTO scheduled_tasks(task_id,task_type,started_at,status) VALUES (?,?,?,'running')
+            """, (task_id, task_type, time.time()))
+        return task_id
+
+    def scheduled_task_finish(self, task_id: str, status: str, detail=None) -> bool:
+        """任务结束：写结束时间、最终状态和详情。只更新仍为 running 的那一条，重复收尾不覆盖已有结果。"""
+        if status not in ("completed", "error"):
+            raise ValueError("定时任务结束状态必须是 completed 或 error")
+        with self.db:
+            result = self.db.execute("""
+                UPDATE scheduled_tasks SET finished_at=?, status=?, detail_json=?
+                WHERE task_id=? AND status='running'
+            """, (time.time(), status, scheduled_detail(detail), task_id))
+        return bool(result.rowcount)
+
+    def _recover_scheduled_tasks(self, now: float) -> None:
+        """上次运行没收尾的定时任务记为错误：进程已不在执行它，结果无法确认，不能一直显示执行中。"""
+        rows = self.db.execute("SELECT task_id, detail_json FROM scheduled_tasks WHERE status='running'").fetchall()
+        for row in rows:
+            try:
+                detail = json.loads(row["detail_json"]) if row["detail_json"] else {}
+            except ValueError:
+                detail = {}
+            detail = dict(detail) if isinstance(detail, dict) else {}
+            detail["error"] = SCHEDULED_INTERRUPTED
+            detail["interrupted"] = True
+            self.db.execute("""
+                UPDATE scheduled_tasks SET finished_at=?, status='error', detail_json=? WHERE task_id=?
+            """, (now, scheduled_detail(detail), row["task_id"]))

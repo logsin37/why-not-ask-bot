@@ -223,6 +223,14 @@ def register_views(app, manager, error_message):
         return await asyncio.to_thread(records.task_queue_entry, request.match_info["id"], runtime=snapshot,
                                        accounts=accounts)
 
+    async def scheduled_tasks(request):
+        page, size = pagination(request)
+        return await asyncio.to_thread(records.scheduled_tasks, page, size)
+
+    async def scheduled_task(request):
+        run_id = int(request.match_info["id"])
+        return await asyncio.to_thread(records.scheduled_task, run_id) if run_id < 2**63 else None
+
     async def settings(_):
         settings = config()
         data = settings.model_dump(mode="json")
@@ -262,5 +270,6 @@ def register_views(app, manager, error_message):
                           ("task-queue", task_queue), ("task-queue/{id}", task_queue_entry),
                           ("attachments", attachments),
                           (r"attachments/{id:a-[0-9a-f]+}/{kind:preview|download}", attachment_file),
+                          ("scheduled-tasks", scheduled_tasks), (r"scheduled-tasks/{id:[0-9]{1,19}}", scheduled_task),
                           ("system-settings", settings)):
         route(path, handler)

@@ -5,7 +5,7 @@ import { request } from './api';
 import { BRAND, Brand, Logo, NavMenu } from './components/NavMenu';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ReviewDrawerProvider } from './components/ReviewDrawer';
-import { useRoute } from './router';
+import { GROUP_OF, GROUP_TITLES, useRoute } from './router';
 import { OverviewPage } from './pages/OverviewPage';
 
 const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m.BotsPage })));
@@ -17,6 +17,7 @@ const SessionsPage = lazy(() => import('./pages/SessionsPage').then((m) => ({ de
 const ImUsersPage = lazy(() => import('./pages/ImUsersPage').then((m) => ({ default: m.ImUsersPage })));
 const AttachmentsPage = lazy(() => import('./pages/AttachmentsPage').then((m) => ({ default: m.AttachmentsPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const ScheduledTasksPage = lazy(() => import('./pages/ScheduledTasksPage').then((m) => ({ default: m.ScheduledTasksPage })));
 
 type Status = { running: boolean; busy: boolean; error: string };
 
@@ -72,9 +73,11 @@ export function App() {
     sessions: <SessionsPage />,
     'im-users': <ImUsersPage />,
     attachments: <AttachmentsPage />,
-    settings: <SettingsPage />,
+    'system-settings': <SettingsPage />,
+    'scheduled-tasks': <ScheduledTasksPage />,
     'not-found': <Result status="404" title="页面不存在" />,
   };
+  const group = GROUP_OF[route.path];
 
   return (
     <ReviewDrawerProvider>
@@ -95,7 +98,7 @@ export function App() {
               {mobile && <Button type="text" icon={<MenuOutlined />} aria-label="打开菜单" onClick={() => setMobileMenu(true)} />}
               <Breadcrumb items={[
                 { title: BRAND },
-                ...(route.name !== 'overview' && route.name !== 'settings' ? [{ title: 'Bot' }] : []),
+                ...(group ? [{ title: GROUP_TITLES[group] ?? group }] : []),
                 { title: route.title },
               ]} />
             </Space>

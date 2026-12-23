@@ -56,3 +56,8 @@ export function isLongText(value: unknown): value is string {
 export function toCount(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
+
+/** Own property of a lookup table only, so a key like `constructor` or `__proto__` cannot fall through to `Object.prototype`. */
+export function own<T>(table: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(table, key) ? table[key] : undefined;
+}

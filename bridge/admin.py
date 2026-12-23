@@ -233,8 +233,9 @@ def application(manager, token, config: AdminConfig):
 
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
-    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments", "/settings",
-                  "/task-queue"):
+    # 页面路由与前端 router.ts 一一对应；旧版顶级 /settings 已并入系统管理，不再提供。
+    for route in ("/", "/bots", "/reviewers", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments",
+                  "/system-settings", "/scheduled-tasks", "/task-queue"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
     # aiohttp treats everything outside {} as literal text, so the suffix is a plain ".png".

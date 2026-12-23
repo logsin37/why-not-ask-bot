@@ -17,6 +17,8 @@ import type {
   ReviewerDetail,
   ReviewerPromptPreview,
   ReviewerRow,
+  ScheduledTaskDetail,
+  ScheduledTaskRow,
   SessionDetail,
   SessionFilter,
   SessionRow,
@@ -199,6 +201,10 @@ export const api = {
     request<Page<TaskQueueRow>>('/task-queue', { ...options, query }),
   taskQueueEntry: (id: string, options?: RequestOptions) =>
     request<TaskQueueDetail>(`/task-queue/${segment(id)}`, options),
+  scheduledTasks: (query: PageQuery, options?: RequestOptions) =>
+    request<Page<ScheduledTaskRow>>('/scheduled-tasks', { ...options, query }),
+  scheduledTask: (id: number, options?: RequestOptions) =>
+    request<ScheduledTaskDetail>(`/scheduled-tasks/${segment(id)}`, options),
   recordFilters: (options?: RequestOptions) => request<RecordFilters>('/record-filters', options),
   systemSettings: (options?: RequestOptions) => request<SystemSettings>('/system-settings', options),
 };

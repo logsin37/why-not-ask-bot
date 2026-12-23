@@ -18,6 +18,8 @@ REVIEW_OUTCOMES = ("allow", "block", "error")
 TREND_DAYS = 7
 RECENT_ERRORS = 10
 MAX_PAGE_SIZE = 100
+# 定时任务执行记录的列表字段；详情（detail_json 解码后的 detail）只在单条接口里给出。
+SCHEDULED_TASK_FIELDS = ("id", "task_id", "task_type", "started_at", "finished_at", "status")
 
 REVIEW_SELECT = """
     SELECT r.id, r.started, a.channel AS channel, i.account_id AS account_id,
@@ -453,6 +455,39 @@ class Records:
             item = self._queue_items(connection, [row], accounts)[0]
             item["queue"] = admin_queue.queue_diagnosis(connection, task_id, item["account_id"], runtime)
         return item
+
+    def scheduled_tasks(self, page, page_size):
+        """定时任务执行记录，按开始时间倒序；列表不带详情，详情见 scheduled_task。"""
+        page, page_size, offset = _bounds(page, page_size)
+        with self._read() as connection:
+            # v0.5.0 及更早的状态库没有这张表（桥接 worker 启动时才建）：按没有记录处理。
+            if connection is None or not self._has_table(connection, "scheduled_tasks"):
+                return _page([], 0, page, page_size)
+            total = connection.execute("SELECT COUNT(*) FROM scheduled_tasks").fetchone()[0]
+            # 只取列表要显示的列；详情 JSON 可能很大，只在单条接口里读。
+            rows = connection.execute(
+                f"SELECT {', '.join(SCHEDULED_TASK_FIELDS)} FROM scheduled_tasks"
+                " ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+                (page_size, offset),
+            ).fetchall()
+        return _page([self._scheduled_task_row(row) for row in rows], total, page, page_size)
+
+    def scheduled_task(self, run_id):
+        """一条定时任务执行记录及其解码后的详情；不存在（含旧库没有表）时返回 None。"""
+        with self._read() as connection:
+            if connection is None or not self._has_table(connection, "scheduled_tasks"):
+                return None
+            row = connection.execute("SELECT * FROM scheduled_tasks WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        detail = self._scheduled_task_row(row)
+        # 存储的详情不是 JSON 对象（损坏或空）时读作没有详情，不让详情页报错。
+        detail["detail"] = _object(row["detail_json"])
+        return detail
+
+    @staticmethod
+    def _scheduled_task_row(row):
+        return {field: row[field] for field in SCHEDULED_TASK_FIELDS}
 
     def session(self, session_id, page, page_size, *, data_root: Path | None = None, accounts=()):
         page, page_size, offset = _bounds(page, page_size)

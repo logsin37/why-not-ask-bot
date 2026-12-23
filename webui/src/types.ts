@@ -318,3 +318,57 @@ export type TaskQueueDetail = TaskQueueRow & { queue: QueueDiagnosis };
 export interface TaskQueueFilter extends SessionFilter {
   state?: string;
 }
+
+/** 定时任务执行记录（scheduled_tasks）：定时任务每跑一次记一行。 */
+export type ScheduledTaskStatus = 'running' | 'completed' | 'error';
+
+export interface ScheduledTaskRow {
+  /** Row id; the detail API is keyed by it. */
+  id: number;
+  /** ID of this execution record (`st-…`); unrelated to the Bot task IDs (`t-…`) shown elsewhere. */
+  task_id: string;
+  /** Job kind, e.g. `attachment_cleanup`; the console picks the detail component by it. */
+  task_type: string;
+  /** Unix seconds. */
+  started_at: number;
+  /** Unix seconds; null while running. For a run cut off by a restart it is the time of the next bridge start. */
+  finished_at: number | null;
+  status: ScheduledTaskStatus;
+}
+
+/** Detail of one execution. `detail` is null while the run is still going or when nothing was recorded. */
+export type ScheduledTaskDetail = ScheduledTaskRow & { detail: Record<string, unknown> | null };
+
+/** An expired attachment the cleanup left registered for the next run. */
+export interface DeferredAttachment {
+  /** Attachment ID (`a-…`). */
+  id: string;
+  /** `unchecked` (original artifact could not be verified) or `delete_failed`. */
+  reason: string;
+  /** Short summary: a fixed sentence or an exception class name, never a path. */
+  error: string;
+}
+
+/**
+ * `detail` of an `attachment_cleanup` run. The bridge writes every count, but a record cut off before the
+ * first count or written by another version may miss some, so the view reads them defensively.
+ */
+export interface AttachmentCleanupDetail {
+  /** Expired registrations scanned this run: cleaned + unchecked + delete_failed. Absent until the scan query
+   *  has succeeded, so a run that failed before scanning or was cut off by a restart does not read as 0. */
+  scanned?: number | null;
+  /** Registrations removed. The original artifact may already have been gone, or was replaced and kept. */
+  cleaned?: number;
+  /** Of the cleaned ones: the original path now holds a different file, which was kept. */
+  replaced?: number;
+  /** Registration kept because the original artifact could not be verified (symlinked path, unreadable). */
+  unchecked?: number;
+  /** Registration kept because deleting the original artifact or the staged copy failed (e.g. permission). */
+  delete_failed?: number;
+  /** First deferred attachments with an error summary; may be shorter than unchecked + delete_failed. */
+  deferred?: DeferredAttachment[];
+  /** Why the run ended in `error`: an exception class name, or the restart-recovery notice. */
+  error?: string;
+  /** True when the bridge marked this run `error` at its next start because the process went away mid-run. */
+  interrupted?: boolean;
+}

@@ -1,6 +1,7 @@
 import {
   AuditOutlined,
   DashboardOutlined,
+  HistoryOutlined,
   InboxOutlined,
   OrderedListOutlined,
   PaperClipOutlined,
@@ -8,6 +9,7 @@ import {
   SafetyCertificateOutlined,
   SettingOutlined,
   TeamOutlined,
+  ToolOutlined,
   WechatWorkOutlined,
 } from '@ant-design/icons';
 import { Menu, Typography } from 'antd';
@@ -43,7 +45,15 @@ export const NAV_ITEMS: MenuProps['items'] = [
       { key: '/attachments', icon: <PaperClipOutlined />, label: '附件' },
     ],
   },
-  { key: '/settings', icon: <SettingOutlined />, label: '系统设置' },
+  {
+    key: 'system',
+    icon: <SettingOutlined />,
+    label: '系统管理',
+    children: [
+      { key: '/system-settings', icon: <ToolOutlined />, label: '系统设置' },
+      { key: '/scheduled-tasks', icon: <HistoryOutlined />, label: '定时任务记录' },
+    ],
+  },
 ];
 
 /** Shared by the desktop sider and the mobile navigation drawer. */

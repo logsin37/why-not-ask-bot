@@ -6,7 +6,9 @@ import asyncio
 import io
 import json
 import os
+import re
 import shlex
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -21,6 +23,7 @@ from PIL import Image, features
 from bridge import attachments as A
 from bridge import attach as attach_module
 from bridge import scope
+from bridge import service
 from bridge.attach import LAUNCHER_NAME, TASK_PLACEHOLDER, launcher_directory, shell_command
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding
@@ -1063,6 +1066,216 @@ def test_cleanup_keeps_registration_when_original_cannot_be_checked_or_deleted(t
             # 清理后再读到旧行：已不在的原产物和副本都按已处理。
         finally:
             await bridge.attach.stop()
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+# ------------------------------------------------------------------ 清理记录 ----
+def scheduled(bridge):
+    """定时任务执行记录，按写入先后。"""
+    return [dict(row) for row in bridge.store.db.execute("SELECT * FROM scheduled_tasks ORDER BY id")]
+
+
+async def cleanup_round(bridge, monkeypatch):
+    """让 cleanup_loop 完整跑一轮：这一轮记完结果后停在等待下一个午夜的位置。"""
+    waiting = asyncio.Event()
+
+    def park(now=None):
+        waiting.set()
+        return HOUR
+
+    monkeypatch.setattr(service, "seconds_until_midnight", park)
+    loop = asyncio.create_task(bridge.cleanup_loop())
+    try:
+        await asyncio.wait_for(waiting.wait(), 10)
+    finally:
+        loop.cancel()
+        await asyncio.gather(loop, return_exceptions=True)
+
+
+def test_cleanup_report_lists_limited_items_and_clips_error_text():
+    report = service.CleanupReport()
+    # 查到到期登记之前没有扫描数：详情里省略这一项，而不是写成 0。
+    assert service.CleanupReport().detail() == {
+        "cleaned": 0, "replaced": 0, "unchecked": 0, "delete_failed": 0, "deferred": []}
+    for n in range(service.RUN_ITEMS_MAX + 5):
+        report.defer(f"a-{n:016x}", "unchecked", "x" * 300)
+    report.scanned, report.cleaned, report.replaced = 60, 5, 2
+    detail = report.detail()
+    assert detail["scanned"] == 60 and detail["unchecked"] == service.RUN_ITEMS_MAX + 5 and detail["delete_failed"] == 0
+    assert len(detail["deferred"]) == service.RUN_ITEMS_MAX and len(detail["deferred"][0]["error"]) == 200
+    assert (detail["cleaned"], detail["replaced"]) == (5, 2)
+
+
+def test_cleanup_loop_records_each_round_with_counts_and_deferred_attachments(tmp_path, monkeypatch):
+    async def scenario():
+        channel = Channel()
+        bridge, account, channel = await ready_for_delivery(channel, tmp_path, ("note.txt", "second.txt"))
+        task = channel.task
+        try:
+            def attachment(owner, name):
+                return next(row for row in rows(bridge, owner["id"]) if row["path"].endswith("/" + name))
+
+            note, second = attachment(task, "note.txt"), attachment(task, "second.txt")
+            artifacts = bridge.task_artifacts(task["id"])
+            aged(bridge, account, task)
+            real_unlink = os.unlink
+
+            def deny_second(path, *args, **kwargs):
+                if os.fspath(path) == str(artifacts / "second.txt"):
+                    raise PermissionError(13, "Permission denied")
+                return real_unlink(path, *args, **kwargs)
+
+            monkeypatch.setattr(A.os, "unlink", deny_second)
+            # 第一轮：note 正常清理；second 的原产物删不掉，登记暂缓。任务本身仍是“已完成”。
+            await cleanup_round(bridge, monkeypatch)
+            first, = scheduled(bridge)
+            assert (first["task_type"], first["status"]) == (service.ATTACHMENT_CLEANUP, "completed")
+            assert first["finished_at"] >= first["started_at"] and re.fullmatch(r"st-[0-9a-f]{16}", first["task_id"])
+            assert json.loads(first["detail_json"]) == {
+                "scanned": 2, "cleaned": 1, "replaced": 0, "unchecked": 0, "delete_failed": 1,
+                "deferred": [{"id": second["id"], "reason": "delete_failed", "error": "PermissionError"}]}
+            assert [row["id"] for row in rows(bridge, task["id"])] == [second["id"]]
+            assert not A.staged_path(bridge.config.home, note["id"]).exists() and not (artifacts / "note.txt").exists()
+
+            # 第二轮：暂缓的 second 这次清掉；另一件的原文件已被替换（替代文件保留）；还有一件的原产物无法核对。
+            monkeypatch.setattr(A.os, "unlink", real_unlink)
+            replaced, replaced_artifacts = await running_task(bridge, account)
+            assert (await register(bridge, replaced, ["note.txt"]))["rejected"] == []
+            (replaced_artifacts / "note.txt").write_text("user rewrote it\n")
+            aged(bridge, account, replaced)
+            unchecked, unchecked_artifacts = await running_task(bridge, account)
+            assert (await register(bridge, unchecked, ["note.txt"]))["rejected"] == []
+            aged(bridge, account, unchecked)
+            unchecked_id = rows(bridge, unchecked["id"])[0]["id"]
+            moved = tmp_path / "moved"
+            os.rename(unchecked_artifacts, moved)
+            os.symlink(moved, unchecked_artifacts)
+            await cleanup_round(bridge, monkeypatch)
+            assert len(scheduled(bridge)) == 2 and scheduled(bridge)[0] == first  # 旧记录不被改写
+            assert json.loads(scheduled(bridge)[1]["detail_json"]) == {
+                "scanned": 3, "cleaned": 2, "replaced": 1, "unchecked": 1, "delete_failed": 0,
+                "deferred": [{"id": unchecked_id, "reason": "unchecked",
+                              "error": "无法核对登记时的原产物（路径经过符号链接或无权读取）"}]}
+            assert rows(bridge, task["id"]) == [] and rows(bridge, replaced["id"]) == []
+            assert (replaced_artifacts / "note.txt").read_text() == "user rewrote it\n"
+            assert [row["id"] for row in rows(bridge, unchecked["id"])] == [unchecked_id]  # 暂缓的登记还在
+        finally:
+            await finish(bridge)
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_loop_records_errors_and_keeps_raising_database_errors(tmp_path, monkeypatch):
+    async def scenario():
+        bridge = make_bridge(tmp_path)
+        try:
+            def broken(*args):
+                raise ValueError("boom /home/private/path token=SECRET")
+
+            monkeypatch.setattr(bridge.store, "expired_attachments", broken)
+            # 普通异常：记为错误后循环照常继续，下一轮仍按点执行。扫描之前就出错：没有扫描数，其余是实际发生过的 0。
+            await cleanup_round(bridge, monkeypatch)
+            failed, = scheduled(bridge)
+            assert failed["status"] == "error" and failed["finished_at"] >= failed["started_at"]
+            assert json.loads(failed["detail_json"]) == {
+                "error": "执行异常：ValueError", "cleaned": 0, "replaced": 0,
+                "unchecked": 0, "delete_failed": 0, "deferred": []}
+            assert "/home/private" not in failed["detail_json"] and "SECRET" not in failed["detail_json"]
+
+            # 状态库错误：同样先记错误，再照旧抛出（由桥接决定是否停止）。
+            def corrupt(*args):
+                raise sqlite3.OperationalError("disk I/O error")
+
+            monkeypatch.setattr(bridge.store, "expired_attachments", corrupt)
+            with pytest.raises(sqlite3.OperationalError):
+                await bridge.cleanup_loop()
+            records = scheduled(bridge)
+            assert [row["status"] for row in records] == ["error", "error"]
+            assert json.loads(records[1]["detail_json"])["error"] == "执行异常：OperationalError"
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_loop_keeps_counts_from_before_a_midway_error(tmp_path, monkeypatch):
+    async def scenario():
+        channel = Channel()
+        bridge, account, channel = await ready_for_delivery(channel, tmp_path, ("note.txt", "second.txt"))
+        task = channel.task
+        try:
+            aged(bridge, account, task)
+            real_delete = bridge.store.delete_attachment
+            deleted = []
+
+            def flaky(attachment_id):
+                if deleted:
+                    raise RuntimeError("row delete failed")  # 第二件：文件已删，登记行没删掉
+                real_delete(attachment_id)
+                deleted.append(attachment_id)
+
+            monkeypatch.setattr(bridge.store, "delete_attachment", flaky)
+            await cleanup_round(bridge, monkeypatch)
+            failed, = scheduled(bridge)
+            assert failed["status"] == "error"
+            # 出错前已经移除的那一件照常计入，不会因为中途出错显示成 0。
+            assert json.loads(failed["detail_json"]) == {
+                "scanned": 2, "cleaned": 1, "replaced": 0, "unchecked": 0, "delete_failed": 0, "deferred": [],
+                "error": "执行异常：RuntimeError"}
+            assert len(deleted) == 1 and len(rows(bridge, task["id"])) == 1
+        finally:
+            await finish(bridge)
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_loop_startup_with_nothing_due_records_zero_counts(tmp_path, monkeypatch):
+    """启动后第一轮没有到期附件：同样留一条已完成记录，各项是实际统计到的 0。"""
+    async def scenario():
+        bridge = make_bridge(tmp_path)
+        try:
+            await cleanup_round(bridge, monkeypatch)
+            record, = scheduled(bridge)
+            assert (record["task_type"], record["status"]) == (service.ATTACHMENT_CLEANUP, "completed")
+            assert record["finished_at"] >= record["started_at"]
+            assert json.loads(record["detail_json"]) == {
+                "scanned": 0, "cleaned": 0, "replaced": 0, "unchecked": 0, "delete_failed": 0, "deferred": []}
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_run_scheduled_does_not_hide_database_errors_while_recording(tmp_path, monkeypatch):
+    async def scenario():
+        bridge = make_bridge(tmp_path)
+        try:
+            def broken(*args):
+                raise ValueError("boom")
+
+            def refuse(*args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(bridge.store, "expired_attachments", broken)
+            monkeypatch.setattr(bridge.store, "scheduled_task_finish", refuse)
+            # 任务异常是普通异常、记录又写不进状态库：状态库错误照常抛出（因果指向任务异常），不被吞掉。
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                await bridge.cleanup_loop()
+            assert isinstance(caught.value.__cause__, ValueError)
+            leftover, = scheduled(bridge)
+            assert leftover["status"] == "running"  # 没能写下结果，留给下次启动的恢复处理
+
+            # 任务异常本身是状态库错误、补记也失败：抛出的仍是任务自己的原始错误。
+            def corrupt(*args):
+                raise sqlite3.DatabaseError("disk I/O error")
+
+            monkeypatch.setattr(bridge.store, "expired_attachments", corrupt)
+            with pytest.raises(sqlite3.DatabaseError, match="^disk I/O error$"):
+                await bridge.cleanup_loop()
+            assert [row["status"] for row in scheduled(bridge)] == ["running", "running"]
+        finally:
             bridge.store.close()
 
     asyncio.run(scenario())

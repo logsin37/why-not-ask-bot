@@ -5,7 +5,19 @@
  */
 import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
-export type RouteName = 'overview' | 'bots' | 'reviewers' | 'reviews' | 'inbound' | 'task-queue' | 'sessions' | 'im-users' | 'attachments' | 'settings' | 'not-found';
+export type RouteName =
+  | 'overview'
+  | 'bots'
+  | 'reviewers'
+  | 'reviews'
+  | 'inbound'
+  | 'task-queue'
+  | 'sessions'
+  | 'im-users'
+  | 'attachments'
+  | 'system-settings'
+  | 'scheduled-tasks'
+  | 'not-found';
 
 export interface Route {
   name: RouteName;
@@ -23,7 +35,8 @@ const ROUTES: Record<string, RouteName> = {
   '/sessions': 'sessions',
   '/im-users': 'im-users',
   '/attachments': 'attachments',
-  '/settings': 'settings',
+  '/system-settings': 'system-settings',
+  '/scheduled-tasks': 'scheduled-tasks',
 };
 
 const TITLES: Record<RouteName, string> = {
@@ -36,10 +49,12 @@ const TITLES: Record<RouteName, string> = {
   sessions: '会话记录',
   'im-users': 'IM 用户',
   attachments: '附件',
-  settings: '系统设置',
+  'system-settings': '系统设置',
+  'scheduled-tasks': '定时任务记录',
   'not-found': '页面不存在',
 };
 
+/** Menu group key of each grouped page; pages left out (overview) sit at the top level. */
 export const GROUP_OF: Record<string, string> = {
   '/bots': 'bot',
   '/reviewers': 'bot',
@@ -49,6 +64,14 @@ export const GROUP_OF: Record<string, string> = {
   '/sessions': 'bot',
   '/im-users': 'bot',
   '/attachments': 'bot',
+  '/system-settings': 'system',
+  '/scheduled-tasks': 'system',
+};
+
+/** Breadcrumb text of each menu group key (the same keys NavMenu uses). */
+export const GROUP_TITLES: Record<string, string> = {
+  bot: 'Bot',
+  system: '系统管理',
 };
 
 export function normalizePath(pathname: string): string {

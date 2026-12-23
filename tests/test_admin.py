@@ -35,7 +35,8 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
         before = manager.path.read_bytes()
         headers = {"Authorization": "Bearer isolated-token"}
         async with TestClient(TestServer(admin.application(manager, "isolated-token", AdminConfig()))) as browser:
-            paths = ("status", "dashboard", "bots", "reviewers", "reviews", "sessions", "system-settings", "record-filters")
+            paths = ("status", "dashboard", "bots", "reviewers", "reviews", "sessions", "system-settings", "record-filters",
+                     "scheduled-tasks")
             for path in paths:
                 assert (await browser.get("/api/" + path)).status == 401
                 assert (await browser.get("/api/" + path, headers={**headers, "Host": "example.test"})).status == 403
@@ -52,7 +53,7 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
             assert bot["connection"] == "stopped" and "secret" not in bot
             for query in ("page=0", "page=-1", "page=1.5", "page_size=101", "outcome=invalid"):
                 assert (await browser.get("/api/reviews?" + query, headers=headers)).status == 400
-            for path in ("bots/missing", "reviewers/missing", "reviews/1", "sessions/missing"):
+            for path in ("bots/missing", "reviewers/missing", "reviews/1", "sessions/missing", "scheduled-tasks/1"):
                 assert (await browser.get("/api/" + path, headers=headers)).status == 404
             for verb in ("save", "start", "stop", "exit", "login", "wecom", "classifier", "opencode"):
                 assert (await browser.post("/api/" + verb, json={}, headers=headers)).status == 404
@@ -139,8 +140,10 @@ def test_web_basic_auth_protects_page_and_api(tmp_path):
             assert (await browser.get("/api/status", headers={
                 **auth_header, "Host": "other.example.test", "X-Forwarded-Host": proxy_headers["Host"],
             })).status == 403
-            for route in ("/bots", "/reviewers", "/reviews", "/sessions", "/settings"):
+            for route in ("/bots", "/reviewers", "/reviews", "/sessions", "/system-settings", "/scheduled-tasks"):
                 assert (await browser.get(route, headers=auth_header)).status == 200
+            # 旧版顶级 /settings 已并入系统管理，不再提供，也不会落到别的页面。
+            assert (await browser.get("/settings", headers=auth_header)).status == 404
             for url in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', await page.text()):
                 assert (await browser.get(url)).status == 401
                 asset = await browser.get(url, headers=auth_header)
@@ -213,7 +216,7 @@ def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path
         path = state / "bridge.sqlite"
         path.write_bytes(b"corrupted-state-fixture")
         async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
-            for route in ("dashboard", "reviews", "inbound", "sessions"):
+            for route in ("dashboard", "reviews", "inbound", "sessions", "scheduled-tasks"):
                 result = await browser.get("/api/" + route, headers={"Authorization": "Bearer fixture-token"})
                 assert result.status == 500
                 assert "DatabaseError" in (await result.json())["error"]

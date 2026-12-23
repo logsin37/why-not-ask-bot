@@ -1,4 +1,5 @@
-import type { AttachmentStatus, Connection, Outcome, PreviewKind, QueueBlockerKind, QueueReason } from './types';
+import { own } from './format';
+import type { AttachmentStatus, Connection, Outcome, PreviewKind, QueueBlockerKind, QueueReason, ScheduledTaskStatus } from './types';
 
 export interface TagSpec {
   text: string;
@@ -163,6 +164,32 @@ export function reasonLabel(code: string | null | undefined): string {
   return label ? `${label}（${code}）` : code;
 }
 
+/** 系统管理 → 定时任务记录：每种定时任务类型的名称；没有登记过的类型原样显示类型值。 */
+export const SCHEDULED_TASK_TYPE_LABELS: Record<string, string> = {
+  attachment_cleanup: '定时清理附件',
+};
+
+export function scheduledTaskTypeLabel(taskType: string): string {
+  return own(SCHEDULED_TASK_TYPE_LABELS, taskType) ?? taskType;
+}
+
+/** running 只表示“还没记录结果”：进程可能仍在执行，也可能已经中止，下次启动桥接时会改记为错误。 */
+export const SCHEDULED_TASK_STATUS_TAGS: Record<ScheduledTaskStatus, TagSpec> = {
+  running: { text: '执行中', color: 'processing', hint: '尚未记录结果：可能仍在执行，也可能进程已中止；下次启动桥接时会改记为错误' },
+  completed: { text: '已完成', color: 'success', hint: '正常跑完；有附件暂缓不影响这个状态，点「详情」看逐项结果' },
+  error: { text: '错误', color: 'error', hint: '执行出错或被中断，点「详情」看原因' },
+};
+
+/** 附件清理里暂缓（登记保留到下次）的两种原因。 */
+export const DEFER_REASON_LABELS: Record<string, string> = {
+  unchecked: '无法核对原产物',
+  delete_failed: '删除失败',
+};
+
+export function deferReasonLabel(reason: string): string {
+  return own(DEFER_REASON_LABELS, reason) ?? reason;
+}
+
 export const FINISH_REASON_LABELS: Record<string, string> = {
   stop: '正常结束',
   length: '达到长度上限',
@@ -277,6 +304,11 @@ export const FIELD_LABELS: Record<string, string> = {
   // misc
   configured: '已配置',
   has_password: '管理密码',
+  // scheduled tasks（系统管理 → 定时任务记录）
+  task_id: '任务 ID',
+  task_type: '任务类型',
+  started_at: '开始时间',
+  finished_at: '结束时间',
 };
 
 export function fieldLabel(key: string): string {

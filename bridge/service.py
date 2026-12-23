@@ -260,6 +260,42 @@ def session_workspace(root: Path, account_id: str, chat_key: str) -> Path:
     return root / "conversations" / account_id / chat_key
 
 
+# 定时任务类型：写进 scheduled_tasks.task_type，管理台按它选择详情组件。目前只有附件清理。
+ATTACHMENT_CLEANUP = "attachment_cleanup"
+RUN_ITEMS_MAX = 50  # 定时任务详情里逐项列出的上限，超出只计数
+
+
+class CleanupReport:
+    """一次附件清理的统计，写进定时任务记录的详情。
+
+    scanned 在查到到期登记后才计入，之前是 None（详情里省略这一项），管理台不会把它读成 0。
+    unchecked（原产物无法核对）和 delete_failed（删除失败，可能是原产物或受控副本）是暂缓的件数，
+    登记保留下次再试；deferred 逐项列出暂缓的附件 ID 和错误摘要，最多 RUN_ITEMS_MAX 条。
+    摘要只有固定说明或异常类名，不带路径。
+    """
+
+    def __init__(self):
+        self.scanned: int | None = None
+        self.cleaned = self.replaced = 0
+        self.reasons = {"unchecked": 0, "delete_failed": 0}
+        self.deferred: list[dict] = []
+
+    def defer(self, attachment_id: str, reason: str, error: str) -> None:
+        self.reasons[reason] += 1
+        if len(self.deferred) < RUN_ITEMS_MAX:
+            self.deferred.append({"id": attachment_id, "reason": reason, "error": error[:200]})
+
+    def detail(self) -> dict:
+        """记录详情：cleaned 是已移除的登记数（原产物可能本来就不在，或已被替换而保留），
+        replaced 是其中原文件已被替换的件数；scanned 只在查到到期登记后给出。"""
+        data = {"cleaned": self.cleaned, "replaced": self.replaced,
+                "unchecked": self.reasons["unchecked"], "delete_failed": self.reasons["delete_failed"],
+                "deferred": list(self.deferred)}
+        if self.scanned is not None:
+            data["scanned"] = self.scanned
+        return data
+
+
 class Bridge:
     def __init__(self, config: Config, store: Store, reviewer, opencode):
         self.config = config
@@ -954,43 +990,86 @@ class Bridge:
             if not await self.deliver_once(account, channel):
                 await asyncio.sleep(0.25)
 
-    def cleanup_attachments(self, now: float | None = None) -> int:
+    def cleanup_attachments(self, now: float | None = None, report: "CleanupReport | None" = None) -> int:
         """删除登记满 24 小时的附件：先删登记时的原产物和受控副本，再删登记行。
 
         原产物无法核对或删除失败时整条登记保留，下次再试；原路径上已是别的文件时保留那个文件。
-        返回本次移除的登记数。
+        返回本次移除的登记数；逐项统计写进 report，供定时任务记录使用。每一步完成后立即计数，
+        中途抛出异常时 report 里留的就是出错前已经发生的结果。
         """
+        report = report if report is not None else CleanupReport()
         removed = 0
         moment = time.time() if now is None else now
-        for row in self.store.expired_attachments(moment - attachments.RETENTION):
+        expired = self.store.expired_attachments(moment - attachments.RETENTION)
+        report.scanned = len(expired)
+        for row in expired:
             prefix = f"{row['detail']}；" if row["detail"] else ""
             try:
                 state = attachments.remove_files(self.config.home, row)
             except attachments.OriginalUnchecked:
+                report.defer(row["id"], "unchecked", "无法核对登记时的原产物（路径经过符号链接或无权读取）")
                 self.store.attachment_note(row["id"], prefix + "等待清理：无法核对登记时的原产物")
                 log.info("attachment kept task=%s attachment=%s reason=原产物无法核对", row["task_id"], row["id"])
                 continue
             except OSError as error:
+                report.defer(row["id"], "delete_failed", type(error).__name__)
                 self.store.attachment_note(row["id"], prefix + f"等待清理：删除失败（{type(error).__name__}）")
                 log.warning("attachment cleanup failed task=%s attachment=%s error=%s",
                             row["task_id"], row["id"], type(error).__name__)
                 continue
-            if state == attachments.REPLACED:
-                log.info("attachment original replaced, kept task=%s attachment=%s", row["task_id"], row["id"])
             self.store.delete_attachment(row["id"])
+            # 登记行删除提交后才计数：cleaned 记的是“已移除的登记”。
             removed += 1
+            report.cleaned += 1
+            if state == attachments.REPLACED:
+                report.replaced += 1
+                log.info("attachment original replaced, kept task=%s attachment=%s", row["task_id"], row["id"])
         return removed
 
-    async def cleanup_loop(self):
-        """启动后补做已到期的清理，此后每天当地 00:00 运行一次。"""
-        while True:
+    def run_scheduled(self, task_type: str, work, detail=None) -> str:
+        """执行一个定时任务并留下执行记录（scheduled_tasks）。
+
+        开始先记 running，正常结束记 completed。work 抛出异常时先记 error，再沿用定时循环原有的异常语义：
+        普通异常记日志后不再抛出，循环继续；sqlite3.Error 照旧抛出。写记录本身遇到 sqlite3.Error 时同样抛出，
+        因果指向任务异常，不在这里吞掉。detail() 给出写进记录的详情，出错时同样取用，带上出错前已经统计到的部分。
+        """
+        task_id = self.store.scheduled_task_start(task_type)
+        try:
+            work()
+        except Exception as error:
+            data = dict(detail()) if detail is not None else {}
+            data["error"] = f"执行异常：{type(error).__name__}"
+            if not isinstance(error, sqlite3.Error):
+                # 先把任务异常连堆栈写进日志，再写记录：记录写不进状态库时照常抛出，不被这里吞掉。
+                log.exception("定时任务执行异常 task=%s type=%s", task_id, task_type)
+                try:
+                    self.store.scheduled_task_finish(task_id, "error", data)
+                except sqlite3.Error as record_error:
+                    log.exception("定时任务出错记录失败 task=%s type=%s", task_id, task_type)
+                    raise record_error from error
+                return task_id
+            # 状态库错误：尽量补一条出错记录后原样抛出；补记也失败时只记日志，不盖住原始错误。
+            log.error("定时任务因状态库错误中止 task=%s type=%s error=%s", task_id, task_type, type(error).__name__)
             try:
-                if self.cleanup_attachments():
-                    log.info("attachments cleaned")
+                self.store.scheduled_task_finish(task_id, "error", data)
             except sqlite3.Error:
-                raise
-            except Exception:
-                log.exception("附件清理异常")
+                log.exception("定时任务出错记录失败 task=%s type=%s", task_id, task_type)
+            raise
+        self.store.scheduled_task_finish(task_id, "completed", dict(detail()) if detail is not None else None)
+        return task_id
+
+    async def cleanup_loop(self):
+        """启动后补做已到期的清理，此后每天当地 00:00 运行一次；每次执行留一条定时任务记录。"""
+        while True:
+            report = CleanupReport()
+
+            def clean():
+                removed = self.cleanup_attachments(report=report)
+                if removed:
+                    log.info("attachments cleaned")
+                return removed
+
+            self.run_scheduled(ATTACHMENT_CLEANUP, clean, report.detail)
             await asyncio.sleep(seconds_until_midnight())
 
     async def run(self, channels, stopping: asyncio.Event):

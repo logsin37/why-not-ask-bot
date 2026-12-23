@@ -9,13 +9,13 @@
 - 支持企微私聊和群聊、文本和图片、多个 Bot，以及向原会话回传文件。
 - 在交给 OpenCode 执行前审核请求，按角色发放工具、Skill 和文件资源权限；可以启用企微人员登记。
 - 同一会话按顺序处理；不同会话可并行，写入独占路径或使用相撞的 Shell 工作目录时排队。
-- 在管理台查看入站流程、审核记录、会话、任务队列及排队原因、企微用户和附件。
+- 在管理台查看入站流程、审核记录、会话、任务队列及排队原因、企微用户和附件；「系统管理」下有本机配置的只读视图（系统设置）和定时任务执行记录（目前只有附件清理：桥接启动后及每天 00:00 各执行一次）。
 
 ## 快速安装
 
 准备 Python 3.11 或更新版本、已配置模型的 OpenCode V2、支持长连接的企业微信智能机器人，以及 OpenAI 兼容的审核接口。
 
-1. 解压 `why-not-ask-bot-v0.5.0.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
+1. 解压 `why-not-ask-bot-v0.5.1.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
 2. 创建仅自己能访问的 `~/.wnab/config/`（Linux / macOS：`install -d -m 700 ~/.wnab ~/.wnab/config`）。将 [`config/accounts.example.yaml`](config/accounts.example.yaml) 复制为 `~/.wnab/config/accounts.yaml`，填入实际 BotID、Secret、审核模型和凭据、OpenCode 模型；只启用已配置的 Bot。凭据只放在本地配置或环境变量里。
 3. 从解压后的目录运行 `python3 start.py`（Windows 可用 `py -3 start.py`）。管理台默认通过回环地址访问；`python3 start.py --no-browser` 可输出本机地址。无固定密码时链接包含访问令牌，只供自己使用。关掉网页不会停服务。
 4. 启动桥接后从授权私聊发一条消息，或在群里 `@` 机器人。确认收到任务编号和最终结果，再扩大使用范围。

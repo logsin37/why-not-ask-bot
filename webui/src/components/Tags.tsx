@@ -1,10 +1,12 @@
 import { Tag, Tooltip } from 'antd';
+import { own } from '../format';
 import {
   CONNECTION_TAGS,
   DELIVERY_KIND_LABELS,
   DELIVERY_STATUS_TAGS,
   OUTCOME_TAGS,
   QUEUE_STATE_TAGS,
+  SCHEDULED_TASK_STATUS_TAGS,
   TASK_STATE_TAGS,
   channelLabel,
   chatTypeLabel,
@@ -33,6 +35,10 @@ export function TaskStateTag({ state }: { state: string }) {
 /** Bot → 任务队列 的状态：queued 读作「队列中」；其余状态沿用任务状态标签。 */
 export function QueueStateTag({ state }: { state: string }) {
   return <SpecTag spec={QUEUE_STATE_TAGS[state] ?? TASK_STATE_TAGS[state]} fallback={state} />;
+}
+
+export function ScheduledTaskStatusTag({ status }: { status: string }) {
+  return <SpecTag spec={own(SCHEDULED_TASK_STATUS_TAGS, status)} fallback={status} />;
 }
 
 export function DeliveryTag({ kind, status }: { kind: string; status: string }) {
