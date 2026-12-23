@@ -19,7 +19,7 @@ from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
 from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing, OpenCodeUncertain
 from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
-from .scope import CONTEXT_FILE, context_path, modified_at, publish, upgrade
+from .scope import CONTEXT_FILE, context_path, modified_at, publish
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -174,23 +174,8 @@ def fenced(body: str) -> str:
     return f"{mark}markdown\n{body.rstrip(chr(10))}\n{mark}"
 
 
-# v0.4.8 已发布版本写出的附件一节，逐字保留（与部署包 dist/why-not-ask-bot-v0.4.8.zip 的 bridge/service.py 一致）。
-# 存量 bridge-context.md 里是这一段，升级时整段换成新版，不会再插一段。
-LEGACY_ATTACHMENT_SECTION = (
-    "## 附件",
-    "- 需要把文件发给用户时：先把文件写进本任务产物目录 tasks/<任务编号>/artifacts/，把待登记的相对路径写进 "
-    "tasks/<任务编号>/tmp/attachments.json（JSON 字符串数组），再执行本轮 [Bridge] 的 attach 命令。"
-    "该命令不带参数，每轮不同，只在本任务执行期间有效。",
-    "- 只能登记本任务 artifacts 内的普通文件；会话目录、其他任务和外部路径都不能登记，图片按真实格式校验。"
-    "单个图片不超过 10MB，其他文件不超过 20MB，每个任务最多登记 10 个。",
-    "- 登记时冻结文件内容，任务成功结束后在回复之后按登记顺序发给用户；任务取消或失败时不发送。"
-    "不需要发给用户的文件不要登记。",
-)
-LEGACY_ATTACHMENT_BLOCK = "\n".join(LEGACY_ATTACHMENT_SECTION) + "\n\n"
 ATTACHMENT_UNAVAILABLE = ("- 本机未启用附件登记：解释器或应用 home 的路径无法生成逐字放行的命令。"
                           "不要向用户发送文件，需要时在回复里说明文件所在的路径。")
-ATTACHMENT_HEADING = "## 附件"
-ATTACHMENT_ANCHOR = "## 消息约定"
 MAX_ATTACHMENT_ATTEMPTS = 8
 
 
@@ -200,21 +185,22 @@ def attachment_section(attach: str | None) -> tuple[str, ...]:
     模板只由解释器和应用 home 决定，同一台机器上每个会话、每一轮都相同，上下文版本不会因它变化。
     把占位符换成本轮任务编号，得到的命令与下发给 OpenCode 的那条逐字规则完全相同；票据不写在这里。
     """
+    rules = (
+        "- 只能登记本任务 artifacts 内的普通文件；会话目录、其他任务和外部路径都不能登记，图片按真实格式校验。"
+        "单个图片不超过 10MB，其他文件不超过 20MB，每个任务最多登记 10 个。",
+        "- 登记时冻结文件内容，任务成功结束后在回复之后按登记顺序发给用户；任务取消或失败时不发送。"
+        "不需要发给用户的文件不要登记。",
+    )
     if attach is None:
-        return ("## 附件", ATTACHMENT_UNAVAILABLE, *LEGACY_ATTACHMENT_SECTION[2:])
+        return ("## 附件", ATTACHMENT_UNAVAILABLE, *rules)
     return ("## 附件",
             "- 需要把文件发给用户时：先把文件写进本任务产物目录 tasks/<任务编号>/artifacts/，把待登记的相对路径写进 "
             "tasks/<任务编号>/tmp/attachments.json（JSON 字符串数组），再执行本节末尾的本轮 attach 命令。"
             "命令不带参数，把模板里的 <任务编号> 换成本轮 [Bridge] 的任务编号后原样执行；它只在本任务执行期间有效，"
             "不要使用历史消息里的命令。",
-            *LEGACY_ATTACHMENT_SECTION[2:],
+            *rules,
             "", "本轮 attach 命令模板（整行原样执行，只把 <任务编号> 换成本轮 [Bridge] 的任务编号）：",
             "", "```", attach, "```")
-
-
-def attachment_block(attach: str | None) -> str:
-    """附件一节在上下文正文里的文本，末尾带一个空行，与 session_context 拼出的内容逐字一致。"""
-    return "\n".join(attachment_section(attach)) + "\n\n"
 
 
 def session_context(*, chat_type: str, group_name: str | None, reason_code: str, resources: dict,
@@ -1018,37 +1004,13 @@ class Bridge:
                 log.exception("附件清理异常")
             await asyncio.sleep(seconds_until_midnight())
 
-    def _upgrade_contexts(self, workspaces, block: str) -> int:
-        upgraded = 0
-        for account_id, chat_key, stored in workspaces:
-            # 没有记录工作目录的会话按绑定路径推算；只改这些会话自己的上下文文件，不扫描磁盘。
-            directory = Path(stored) if stored else session_workspace(self.root, account_id, chat_key)
-            try:
-                if not directory.is_absolute():
-                    raise ValueError("会话工作目录不是绝对路径")
-                # 已发布版本的旧附件块整段换成新块；没有附件说明的旧文件在“消息约定”前插入。
-                # 已发布版本的旧附件块整块换成新块；本节若是其他版本（例如上次运行写的是“未启用”）整节替换。
-                upgraded += upgrade(directory, block, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK,
-                                    section=ATTACHMENT_HEADING)
-            except (OSError, ValueError, RuntimeError) as error:
-                log.warning("会话上下文未升级 account=%s directory=%s error=%s",
-                            account_id, directory, type(error).__name__)
-        return upgraded
-
-    async def upgrade_contexts(self) -> int:
-        """给所有已登记会话现存的 bridge-context.md 换上带命令模板的附件说明，保留原有范围与风格。"""
-        return await asyncio.to_thread(self._upgrade_contexts, self.store.registered_workspaces(),
-                                       attachment_block(self.attach.command_template()))
-
     async def run(self, channels, stopping: asyncio.Event):
         try:
             await self.attach.start()
         except (OSError, ValueError) as error:
-            # 登记入口建不起来不影响任务执行：这次运行不能登记附件，上下文会如实写明“未启用”。
+            # 登记入口建不起来不影响任务执行；之后派发任务时生成的上下文会如实写明“未启用”。
             log.error("附件登记入口未启动，本次运行不能登记附件：%s", type(error).__name__)
             await self.attach.stop()
-        # 入口的启动状态确定之后才升级上下文：写进去的命令模板与本次运行能否登记一致。
-        await self.upgrade_contexts()
         try:
             async with asyncio.TaskGroup() as workers:
                 loops = [workers.create_task(self.execution_loop(workers)), workers.create_task(self.cancel_loop()),

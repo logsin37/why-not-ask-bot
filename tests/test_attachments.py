@@ -1,9 +1,8 @@
-"""任务附件：登记入口与越权拒绝、路径和格式校验、受控副本、逐件投递与取消竞态、清理和上下文升级。
+"""任务附件：登记入口与越权拒绝、路径和格式校验、受控副本、逐件投递与取消竞态、清理和派发上下文。
 
 登记入口用真实启动器子进程验收；企微适配器用假通道，只验证服务层对 before_send 边界和回执的处理。
 """
 import asyncio
-import hashlib
 import io
 import json
 import os
@@ -26,9 +25,7 @@ from bridge.attach import LAUNCHER_NAME, TASK_PLACEHOLDER, launcher_directory, s
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding
 from bridge.review import ReviewDecision
-from bridge.service import (ATTACHMENT_ANCHOR, ATTACHMENT_HEADING, ATTACHMENT_UNAVAILABLE, LEGACY_ATTACHMENT_BLOCK,
-                            LEGACY_ATTACHMENT_SECTION, Bridge, attachment_block, seconds_until_midnight,
-                            session_context)
+from bridge.service import ATTACHMENT_UNAVAILABLE, Bridge, attachment_section, seconds_until_midnight
 from bridge.store import Store, attachment_stop_text
 
 HOUR = 3600
@@ -1084,26 +1081,8 @@ def test_seconds_until_midnight_follows_local_timezone(monkeypatch):
 
 
 # ------------------------------------------------------------------ 上下文 ----
-CONTEXT_INPUTS = dict(chat_type="group", group_name="桥梁群", reason_code="configured",
-                      resources={"repo": {"kind": "path", "description": "读仓库", "path": "/repo", "modes": ["read"]}},
-                      reply_style="请用中文回答。\n```\n代码\n```")
 TEMPLATE_HOME = Path("/home/context-tester/.wnab")
 TEMPLATE = attach_module.command_template(TEMPLATE_HOME)
-NEW_BLOCK = attachment_block(TEMPLATE)
-
-
-def new_context(attach: str | None = TEMPLATE) -> str:
-    return session_context(**CONTEXT_INPUTS, attach=attach)
-
-
-def old_context() -> str:
-    """v0.4.7 写出的上下文正文：新模板去掉附件一节。"""
-    return new_context().replace(NEW_BLOCK, "", 1)
-
-
-def published_context() -> str:
-    """线上 v0.4.8 写出的上下文正文：附件一节是已发布的旧块，没有命令模板。"""
-    return new_context().replace(NEW_BLOCK, LEGACY_ATTACHMENT_BLOCK, 1)
 
 
 def test_context_command_template_matches_the_rule_and_carries_no_ticket():
@@ -1122,149 +1101,15 @@ def test_context_command_template_matches_the_rule_and_carries_no_ticket():
 
 
 def test_context_section_is_stable_and_unavailable_is_explicit():
-    section = attachment_block(TEMPLATE)
-    assert section.count(ATTACHMENT_HEADING) == 1 and section.endswith("```\n\n")
+    section = "\n".join(attachment_section(TEMPLATE))
+    assert section.count("## 附件") == 1 and section.endswith("```")
     assert f"```\n{TEMPLATE}\n```" in section and "本轮 [Bridge] 的 attach 命令" not in section
-    assert attachment_block(attach_module.command_template(Path("/home/other"))) == section.replace(
+    other = "\n".join(attachment_section(attach_module.command_template(Path("/home/other"))))
+    assert other == section.replace(
         TEMPLATE_HOME.as_posix(), "/home/other")  # 只随解释器和 home 变化，不随会话或轮次变化
-    unavailable = attachment_block(None)
+    unavailable = "\n".join(attachment_section(None))
     assert ATTACHMENT_UNAVAILABLE in unavailable and "```" not in unavailable and TEMPLATE not in unavailable
-    assert unavailable.count(ATTACHMENT_HEADING) == 1 and all(line in unavailable for line in LEGACY_ATTACHMENT_SECTION[2:])
-
-
-def test_context_upgrade_matches_new_template_and_stays_atomic(tmp_path, monkeypatch):
-    directory = tmp_path / "session"
-    directory.mkdir()
-    first = scope.publish(directory, old_context())
-    assert "## 附件" not in (directory / scope.CONTEXT_FILE).read_text()
-    assert scope.upgrade(directory, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is True
-    upgraded = (directory / scope.CONTEXT_FILE).read_text()
-    assert upgraded == scope.context_bytes(new_context(), scope.parse(upgraded.encode())[0]).decode()
-    assert scope.parse(upgraded.encode())[0] != first["version"]  # 换新版本
-    assert scope.upgrade(directory, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is False  # 已是新版
-    # 升级结果与下次派发生成的内容逐字一致：版本不变、不重写。
-    assert scope.publish(directory, new_context())["version"] == scope.parse(upgraded.encode())[0]
-    assert (directory / scope.CONTEXT_FILE).read_text() == upgraded
-    assert list(directory.glob(".bridge-context-*")) == []
-    # 写入失败时旧文件完好、不留临时文件。
-    other = tmp_path / "other"
-    other.mkdir()
-    scope.publish(other, published_context())
-    before = (other / scope.CONTEXT_FILE).read_bytes()
-
-    def fail(*args, **kwargs):
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(scope.os, "replace", fail)
-    with pytest.raises(OSError):
-        scope.upgrade(other, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING)
-    assert (other / scope.CONTEXT_FILE).read_bytes() == before
-    assert list(other.glob(".bridge-context-*")) == []
-    # 不是本模板的文件、不存在的文件和符号链接位置。
-    plain = tmp_path / "plain"
-    plain.mkdir()
-    (plain / scope.CONTEXT_FILE).write_text("# 别的文件\n")
-    assert scope.upgrade(plain, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is False
-    assert (plain / scope.CONTEXT_FILE).read_text() == "# 别的文件\n"
-    assert scope.upgrade(tmp_path / "missing", NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK) is False
-    assert not (tmp_path / "missing").exists()
-    linked = tmp_path / "linked"
-    linked.mkdir()
-    os.symlink(plain / scope.CONTEXT_FILE, linked / scope.CONTEXT_FILE)
-    with pytest.raises(ValueError):
-        scope.upgrade(linked, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING)
-
-
-def test_context_upgrade_replaces_published_block_exactly_once(tmp_path):
-    """线上 v0.4.8 的存量文件已带旧附件块：整块换成带命令模板的新块，只换一次版本，不出现两段。"""
-    directory = tmp_path / "published"
-    directory.mkdir()
-    published = scope.publish(directory, published_context())
-    body = scope.parse((directory / scope.CONTEXT_FILE).read_bytes())[1]
-    assert LEGACY_ATTACHMENT_BLOCK in body and TEMPLATE not in body  # 回复风格里的围栏与附件无关
-    assert scope.upgrade(directory, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is True
-    content = (directory / scope.CONTEXT_FILE).read_text()
-    version, upgraded = scope.parse(content.encode())
-    assert upgraded.count(ATTACHMENT_HEADING) == 1 and LEGACY_ATTACHMENT_BLOCK not in upgraded
-    assert upgraded == scope.parse(scope.context_bytes(new_context(), version))[1]
-    assert version != published["version"]
-    # 除附件一节外，其余正文逐字不变。
-    assert upgraded.replace(NEW_BLOCK, "") == body.replace(LEGACY_ATTACHMENT_BLOCK, "")
-    assert list(directory.glob(".bridge-context-*")) == []
-    # 再升级一次不动：版本与内容都不变；下一轮派发生成的内容与之逐字一致。
-    assert scope.upgrade(directory, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is False
-    assert (directory / scope.CONTEXT_FILE).read_text() == content
-    assert scope.publish(directory, new_context())["version"] == version
-    # 同一旧块被重复写入过的文件：升级后只剩一段。
-    twice = tmp_path / "twice"
-    twice.mkdir()
-    scope.publish(twice, published_context().replace(LEGACY_ATTACHMENT_BLOCK, LEGACY_ATTACHMENT_BLOCK * 2, 1))
-    assert scope.upgrade(twice, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is True
-    assert scope.parse((twice / scope.CONTEXT_FILE).read_bytes())[1].count(ATTACHMENT_HEADING) == 1
-    # 上次运行写的是“未启用”、这次入口可用（或反过来）：同一节整节替换，仍然只有一段。
-    for index, (before, after) in enumerate(((attachment_block(None), NEW_BLOCK), (NEW_BLOCK, attachment_block(None)))):
-        switched = tmp_path / f"switched-{index}"
-        switched.mkdir()
-        scope.publish(switched, new_context().replace(NEW_BLOCK, before, 1))
-        assert scope.upgrade(switched, after, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is True
-        text = (switched / scope.CONTEXT_FILE).read_text()
-        assert after in text and before not in text and text.count(ATTACHMENT_HEADING) == 1
-    # 没有附件说明的 v0.4.7 文件和没有任务的闲置目录：前者插入一次，后者不被创建或改写。
-    idle = tmp_path / "idle"
-    idle.mkdir()
-    (idle / "notes.txt").write_text("idle\n")
-    assert scope.upgrade(idle, NEW_BLOCK, ATTACHMENT_ANCHOR, LEGACY_ATTACHMENT_BLOCK, section=ATTACHMENT_HEADING) is False
-    assert sorted(entry.name for entry in idle.iterdir()) == ["notes.txt"]
-
-
-def test_bridge_upgrades_only_registered_workspaces(tmp_path):
-    async def scenario():
-        bridge = make_bridge(tmp_path)
-        account = bridge.accounts["alpha"]
-        try:
-            stored = tmp_path / "stored"       # 状态库里记录的工作目录：线上旧块，应整块替换
-            legacy = tmp_path / "legacy"       # 只有会话绑定、没有工作目录记录：按绑定路径推算
-            skipped = tmp_path / "skipped"     # 记录的目录是符号链接：跳过
-            untouched = tmp_path / "untouched" # 没有登记的目录：不扫描、不改
-            latest = tmp_path / "latest"       # 已是新版：不动
-            await bridge.attach.start()        # 模板只在入口监听时才给出，与线上一致
-            template = bridge.attach.command_template()
-            for directory in (stored, legacy, tmp_path / "real", untouched, latest):
-                directory.mkdir()
-            os.symlink(tmp_path / "real", skipped)
-            scope.publish(stored, published_context())
-            scope.publish(tmp_path / "real", published_context())
-            scope.publish(untouched, published_context())
-            scope.publish(latest, new_context(template))
-            latest_version = scope.parse((latest / scope.CONTEXT_FILE).read_bytes())[0]
-            chat_key = hashlib.sha256(json.dumps((account.id, "single", "user-9")).encode()).hexdigest()
-            fallback = bridge.root / "conversations" / account.id / chat_key
-            fallback.mkdir(parents=True)
-            scope.publish(fallback, old_context())
-            for session_id, chat_type, chat_id, key, directory in (
-                    ("ses_stored", "group", "group-1", "key-stored", stored),
-                    ("ses_skipped", "group", "group-2", "key-skipped", skipped),
-                    ("ses_latest", "group", "group-3", "key-latest", latest)):
-                bridge.store.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?)",
-                                        (account.id, chat_type, chat_id, key, session_id, "owner-" + session_id))
-                bridge.store.db.execute("INSERT INTO session_workspaces VALUES (?,?)", (session_id, str(directory)))
-            bridge.store.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?)",
-                                    (account.id, "single", "user-9", chat_key, "ses_legacy", "owner-legacy"))
-            assert await bridge.upgrade_contexts() == 2
-            for directory in (stored, fallback):
-                content = (directory / scope.CONTEXT_FILE).read_text()
-                assert content.count(ATTACHMENT_HEADING) == 1 and f"```\n{template}\n```" in content
-                assert LEGACY_ATTACHMENT_BLOCK not in content and list(directory.glob(".bridge-context-*")) == []
-            for directory in (tmp_path / "real", untouched):
-                content = (directory / scope.CONTEXT_FILE).read_text()
-                assert LEGACY_ATTACHMENT_BLOCK in content and template not in content
-            assert scope.parse((latest / scope.CONTEXT_FILE).read_bytes())[0] == latest_version
-            assert await bridge.upgrade_contexts() == 0
-        finally:
-            await bridge.attach.stop()
-            bridge.store.close()
-
-    asyncio.run(scenario())
+    assert unavailable.count("## 附件") == 1 and "只能登记本任务 artifacts 内的普通文件" in unavailable
 
 
 def test_context_command_template_is_stable_across_turns_of_one_session(tmp_path):
@@ -1327,45 +1172,6 @@ def test_unsafe_command_path_disables_registration_but_not_the_task(tmp_path, mo
             assert ATTACHMENT_UNAVAILABLE in context and "```" not in context
             assert not (bridge.config.home / "run" / "attachments" / task["id"]).exists()
             assert bridge.attach.issue(task["id"], bridge.attach_manifest(task["id"])) is None
-        finally:
-            await bridge.attach.stop()
-            bridge.store.close()
-
-    asyncio.run(scenario())
-
-
-def test_context_says_unavailable_until_the_entry_is_listening(tmp_path, monkeypatch):
-    """入口没在监听（未启动、启动失败、已关闭）时上下文写“未启用”，不会写出一条用不了的命令。"""
-    async def refuse(*args, **kwargs):
-        raise OSError(98, "Address already in use")
-
-    async def scenario():
-        bridge = make_bridge(tmp_path)
-        account = bridge.accounts["alpha"]
-        stored = tmp_path / "stored"
-        stored.mkdir()
-        scope.publish(stored, published_context())
-        bridge.store.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?)",
-                                (account.id, "group", "group-1", "key-1", "ses-1", "owner-1"))
-        bridge.store.db.execute("INSERT INTO session_workspaces VALUES ('ses-1', ?)", (str(stored),))
-        try:
-            assert bridge.attach.command_template() is None  # 尚未启动
-            assert ATTACHMENT_UNAVAILABLE in attachment_block(bridge.attach.command_template())
-            monkeypatch.setattr(attach_module.asyncio, "start_unix_server", refuse)
-            monkeypatch.setattr(attach_module.asyncio, "start_server", refuse)
-            stopping = asyncio.Event()
-            stopping.set()
-            await bridge.run({}, stopping)  # 启动失败不拖垮桥接器；升级在启动结果确定之后进行
-            assert bridge.attach.command_template() is None and bridge.attach.endpoint is None
-            text = (stored / scope.CONTEXT_FILE).read_text()
-            assert ATTACHMENT_UNAVAILABLE in text and LEGACY_ATTACHMENT_BLOCK not in text
-            assert text.count(ATTACHMENT_HEADING) == 1 and "run/attachments/" not in text
-            # 入口恢复后把同一节换回带命令模板的新块；关闭后模板又不可用。
-            monkeypatch.undo()
-            await bridge.attach.start()
-            assert bridge.attach.command_template() == TEMPLATE.replace(TEMPLATE_HOME.as_posix(), bridge.config.home.as_posix())
-            await bridge.attach.stop()
-            assert bridge.attach.command_template() is None
         finally:
             await bridge.attach.stop()
             bridge.store.close()

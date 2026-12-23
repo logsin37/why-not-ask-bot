@@ -733,10 +733,3 @@ class Store:
     def delete_attachment(self, attachment_id: str) -> None:
         with self.db:
             self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
-
-    def registered_workspaces(self):
-        """已登记会话的工作目录（没派发过的会话没有记录），只用于升级这些会话自己的上下文文件。"""
-        return self.db.execute("""
-            SELECT c.account_id, c.chat_key, w.directory FROM chats c
-            LEFT JOIN session_workspaces w ON w.session_id=c.session_id ORDER BY c.session_id
-        """).fetchall()
