@@ -43,7 +43,10 @@ class _APIError(OpenCodeError):
         )
 
 
-_BRIDGE = "why-not-ask-bot"
+_BRIDGE = "wnab"
+# Sessions and prompt messages written before the rename carry the former product name under this key.
+# It is read with the same checks and is never written again.
+_LEGACY_BRIDGE = "yqcloud-bot-bridge"
 _AGENT = "build"
 _SETTINGS_MESSAGES = {"agent-switched", "model-switched", "location-switched"}
 # `opencode api --data` takes a literal JSON argument. Leave room on Windows for command-line
@@ -82,6 +85,22 @@ def _data(body: object, expected: type):
 def _overflows(body: dict) -> bool:
     """Whether `opencode api --data` cannot carry this body as one argument."""
     return len(json.dumps(body, ensure_ascii=False).encode("utf-8")) >= _ARGV_LIMIT
+
+
+def _binding_of(session: dict) -> object | None:
+    """The binding this bridge stored on a session, under its current or its former key.
+    None when the key is absent, or when both are present: such a session is not claimed."""
+    metadata = session.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    keys = [key for key in (_BRIDGE, _LEGACY_BRIDGE) if key in metadata]
+    return metadata[keys[0]] if len(keys) == 1 else None
+
+
+def _marked(metadata: object, session_id: str) -> bool:
+    """Whether a user message is this bridge's own prompt for exactly `session_id`, under either key.
+    Anything else (another session, extra entries, another owner of the message) does not match."""
+    return isinstance(metadata, dict) and any(metadata == {key: session_id} for key in (_BRIDGE, _LEGACY_BRIDGE))
 
 
 def _registration(env) -> tuple[str, httpx.BasicAuth | None, dict]:
@@ -228,8 +247,7 @@ class OpenCode:
 
     @staticmethod
     def _binding(session: dict, session_id: str, expected: dict | None = None) -> dict:
-        metadata = session.get("metadata")
-        binding = metadata.get(_BRIDGE) if isinstance(metadata, dict) else None
+        binding = _binding_of(session)
         if (session.get("id") != session_id or session.get("parentID") or not isinstance(binding, dict)
                 or binding.get("sessionID") != session_id or not isinstance(binding.get("owner"), str)
                 or not binding["owner"] or (expected is not None and binding != expected)):
@@ -458,7 +476,7 @@ class OpenCode:
                 if not head:
                     head = message["id"]
                 if message["id"] == message_id:
-                    if message.get("type") != "user" or message.get("metadata") != {_BRIDGE: session_id}:
+                    if message.get("type") != "user" or not _marked(message.get("metadata"), session_id):
                         raise OpenCodeUncertain("OpenCode 历史中的消息不属于本轮提交")
                     return head, history
                 if message.get("type") == "user":
@@ -573,7 +591,7 @@ class OpenCode:
                 for item in await self._inbox(session_id):
                     payload = item.get("payload")
                     if (item.get("type") == "user" and isinstance(payload, dict)
-                            and payload.get("metadata") == {_BRIDGE: session_id}):
+                            and _marked(payload.get("metadata"), session_id)):
                         message_id = _id(item.get("id"), "msg_")
                         await self._request("delete", f"{path}/inbox/{message_id}")
                 for job in await self._jobs(session_id):

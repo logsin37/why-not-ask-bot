@@ -14,7 +14,7 @@ export interface AuthState {
   token?: string;
 }
 
-const STORAGE_KEY = 'why-not-ask-bot-token';
+const STORAGE_KEY = 'wnab-token';
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,256}$/;
 
 let current: AuthState = { mode: 'basic' };

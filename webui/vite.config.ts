@@ -6,6 +6,7 @@ export default defineConfig({
   build: {
     outDir: '../bridge/web/dist',
     emptyOutDir: true,
+    license: { fileName: 'THIRD_PARTY_LICENSES.md' },
     rollupOptions: {
       output: {
         manualChunks: {

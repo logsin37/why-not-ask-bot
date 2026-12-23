@@ -7,8 +7,11 @@ body { margin: 0; }
 .app-header { height: 64px; padding: 0 24px; background: #fff; border-bottom: 1px solid #f0f0f0; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .app-content { padding: 24px; }
 .brand { display: flex; align-items: center; gap: 10px; height: 64px; padding: 0 16px; white-space: nowrap; }
-.brand-icon { color: #69b1ff; font-size: 24px; }
+.brand-logo { flex: none; width: 36px; height: 36px; object-fit: contain; color: #69b1ff; font-size: 24px; }
+.brand-names { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .brand .brand-text { color: #fff; font-weight: 600; font-size: 15px; }
+.brand .brand-subtext { color: rgba(255, 255, 255, 0.65); font-size: 11px; }
+.drawer-logo { flex: none; width: 32px; height: 32px; object-fit: contain; color: #69b1ff; font-size: 24px; }
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header-main h4 { margin: 0 0 6px; }
 .mono { font-family: 'SFMono-Regular', Consolas, monospace; }

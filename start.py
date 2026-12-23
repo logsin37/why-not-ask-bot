@@ -1,4 +1,4 @@
-"""Bootstrap using the workstation's Python, then start or open the local manager."""
+"""Bootstrap using the workstation's Python, then start or open the Why Not Ask Bot (wnab) local manager."""
 
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 from bridge.admin_auth import BASIC_CHALLENGE
-from bridge.platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
+from bridge.platform_paths import HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home
 
 
 ROOT = Path(__file__).resolve().parent
@@ -63,7 +63,7 @@ def manager_url(home):
 
 def open_manager(url, browser):
     if browser and webbrowser.open(url):
-        print("已打开 Why Not Ask Bot 本机管理页。")
+        print("已打开何不问智械 Why Not Ask Bot 本机管理页。")
     else:
         print(f"本机管理链接（仅自己使用）：{url}")
 
@@ -104,8 +104,9 @@ def launch_background(home, browser):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="启动 Why Not Ask Bot 并打开本机管理页")
-    parser.add_argument("--home", help=f"应用目录，优先于 {HOME_ENV}，默认 ~/.wnab")
+    parser = argparse.ArgumentParser(description="启动何不问智械 Why Not Ask Bot 并打开本机管理页")
+    parser.add_argument("--home",
+                        help=f"应用目录，优先于 {HOME_ENV}（旧变量 {LEGACY_HOME_ENV} 仍可识别），默认 ~/.wnab")
     parser.add_argument("--no-browser", action="store_true", help="只输出本机管理链接")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--serve", action="store_true", help="在前台运行本地管理服务，适用于进程管理器")
@@ -114,7 +115,7 @@ def main():
     parser.add_argument("--start-bridge", action="store_true", help="随 --serve 启动桥接任务，退出由进程管理器控制")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
-        parser.exit(2, "Why Not Ask Bot 需要 Python 3.11 或更新版本。\n")
+        parser.exit(2, "何不问智械 Why Not Ask Bot 需要 Python 3.11 或更新版本。\n")
     if args.start_bridge and not args.serve:
         parser.error("--start-bridge 必须和 --serve 一起使用")
     os.umask(0o077)

@@ -5,6 +5,8 @@ import base64
 import copy
 import json
 
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -48,7 +50,7 @@ def small_files():
 
 def session_row(**changes):
     row = {"id": SESSION, "agent": "build", "location": {"directory": DIRECTORY},
-           "metadata": {"why-not-ask-bot": dict(BINDING)}, "model": MODEL, "permissions": []}
+           "metadata": {"wnab": dict(BINDING)}, "model": MODEL, "permissions": []}
     row.update(changes)
     return row
 
@@ -145,7 +147,7 @@ def cli_adapter(monkeypatch, session, env):
     cli = FakeCLI(session)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
     adapter = OpenCode(timeout=30, cli_env=env)
-    adapter._bindings[SESSION] = copy.deepcopy(session["metadata"]["why-not-ask-bot"])
+    adapter._bindings[SESSION] = copy.deepcopy(session["metadata"]["wnab"])
     adapter._prepared[SESSION] = (MODEL, [])
     return adapter, cli
 
@@ -206,7 +208,7 @@ def test_large_attachment_is_posted_to_the_registered_loopback_service_not_argv(
     prompt = service.requests[-1]
     assert prompt.headers["content-type"] == "application/json" and len(prompt.content) > opencode._ARGV_LIMIT
     assert json.loads(prompt.content) == {"id": MESSAGE, "text": "请看这张截图", "delivery": "queue",
-                                          "metadata": {"why-not-ask-bot": SESSION}, "files": files}
+                                          "metadata": {"wnab": SESSION}, "files": files}
     (kwargs,) = created
     assert kwargs["base_url"] == base and kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
     assert kwargs["timeout"] == 30
@@ -226,7 +228,7 @@ def test_small_attachment_keeps_the_cli_argv_path(monkeypatch, tmp_path):
     cli = asyncio.run(scenario())
     assert [(args[2], args[3]) for args in cli.calls] == [("get", SESSION_PATH), ("post", PROMPT_PATH)]
     sent = json.loads(cli.calls[1][cli.calls[1].index("--data") + 1])
-    assert sent["files"] == files and sent["metadata"] == {"why-not-ask-bot": SESSION}
+    assert sent["files"] == files and sent["metadata"] == {"wnab": SESSION}
     assert service.requests == [] and created == []
 
 
@@ -365,13 +367,16 @@ def test_a_registration_without_a_version_never_gets_the_prompt(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("session, message", [
-    (session_row(metadata={"why-not-ask-bot": {**BINDING, "owner": "someone-else"}}), "归属不匹配"),
+    (session_row(metadata={"wnab": {**BINDING, "owner": "someone-else"}}), "归属不匹配"),
+    (session_row(metadata={"yqcloud-bot-bridge": {**BINDING, "owner": "someone-else"}}), "归属不匹配"),
+    (session_row(metadata={"wnab": BINDING, "yqcloud-bot-bridge": BINDING}), "归属不匹配"),
     (session_row(parentID="ses_parent"), "归属不匹配"),
     (session_row(location={"directory": "/tmp/opencode/elsewhere"}), "已变更"),
     (session_row(permissions=[{"action": "read", "resource": "*", "effect": "allow"}]), "权限已变更"),
     (session_row(model={**MODEL, "id": "other"}), "模型或权限已变更"),
     (None, "已删除"),
-], ids=["other-owner", "child-session", "other-directory", "other-permissions", "other-model", "missing"])
+], ids=["other-owner", "former-key-other-owner", "both-keys", "child-session", "other-directory",
+        "other-permissions", "other-model", "missing"])
 def test_the_session_is_rechecked_on_the_service_before_the_prompt(monkeypatch, tmp_path, session, message):
     service = FakeService(session_row())
     if session is None:

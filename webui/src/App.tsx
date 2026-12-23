@@ -2,7 +2,7 @@ import { MenuOutlined } from '@ant-design/icons';
 import { Badge, Breadcrumb, Button, Drawer, Grid, Layout, Result, Space, Typography } from 'antd';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { request } from './api';
-import { Brand, NavMenu } from './components/NavMenu';
+import { BRAND, Brand, Logo, NavMenu } from './components/NavMenu';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ReviewDrawerProvider } from './components/ReviewDrawer';
 import { useRoute } from './router';
@@ -85,7 +85,7 @@ export function App() {
             <NavMenu route={route} />
           </Layout.Sider>
         )}
-        <Drawer title="Why Not Ask Bot" placement="left" open={mobileMenu && mobile}
+        <Drawer title={<Space><Logo size={32} className="drawer-logo" />{BRAND}</Space>} placement="left" open={mobileMenu && mobile}
           onClose={() => setMobileMenu(false)} styles={{ body: { padding: 0, background: '#001529' } }}>
           <NavMenu route={route} onNavigate={() => setMobileMenu(false)} />
         </Drawer>
@@ -94,7 +94,7 @@ export function App() {
             <Space>
               {mobile && <Button type="text" icon={<MenuOutlined />} aria-label="打开菜单" onClick={() => setMobileMenu(true)} />}
               <Breadcrumb items={[
-                { title: 'Why Not Ask Bot' },
+                { title: BRAND },
                 ...(route.name !== 'overview' && route.name !== 'settings' ? [{ title: 'Bot' }] : []),
                 { title: route.title },
               ]} />

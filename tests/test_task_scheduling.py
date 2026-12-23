@@ -252,7 +252,7 @@ def test_shell_workdir_is_exclusive_write(tmp_path, monkeypatch, b_shell, c_shel
     monkeypatch.setenv("USERPROFILE", str(home))
 
     async def scenario():
-        root = home / "code" / "projects" / "repo"
+        root = home / "code" / "hand" / "repo"
         child = root / "sub"
         blocker_res = shell_res(root) if b_shell else path_res(root, READ)
         candidate_res = shell_res(child) if c_shell else path_res(child, *c_spec)

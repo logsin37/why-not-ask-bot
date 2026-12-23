@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -16,18 +17,27 @@ def build(output: Path) -> Path:
     assets = ROOT / "bridge" / "web" / "dist"
     bundles = sorted(path for path in (assets / "assets").glob("*")
                      if path.is_file() and path.suffix in {".js", ".css"})
-    if not (assets / "index.html").is_file() or not any(path.suffix == ".js" for path in bundles):
+    logos = sorted(path for path in assets.glob("logo-*.png") if path.is_file())
+    notices = assets / "THIRD_PARTY_LICENSES.md"
+    if not (assets / "index.html").is_file() or not notices.is_file() or not any(path.suffix == ".js" for path in bundles):
         raise ValueError("缺少前端构建产物，请先运行 npm --prefix webui ci 和 npm --prefix webui run build。")
+    # The page names its icons by URL: a release without them would answer 404 where the browser looks.
+    page = (assets / "index.html").read_text(encoding="utf-8")
+    missing = sorted(set(re.findall(r'(?:src|href)="(/logo-[0-9]+\.png)"', page)) - {f"/{path.name}" for path in logos})
+    if missing:
+        raise ValueError(f"缺少页面引用的 logo：{' '.join(missing)}。请准备 webui/public/logo-<尺寸>.png 并重新构建前端。")
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     name = f"{project['name']}-v{project['version']}"
-    files = [ROOT / name for name in ("start.py", "requirements.lock", "README.md", "pyproject.toml",
-                                         "config/accounts.example.yaml", "deploy/why-not-ask-bot.service",
+    files = [ROOT / name for name in ("start.py", "requirements.lock", "README.md", "AGENTS.md", "AI_INSTALL.md",
+                                         "LICENSE", "pyproject.toml", "config/accounts.example.yaml", "deploy/wnab.service",
                                          "webui/package.json", "webui/package-lock.json", "webui/tsconfig.json",
                                          "webui/vite.config.ts", "webui/index.html", "build_zip.py")]
     files.extend(sorted(path for path in (ROOT / "webui" / "src").rglob("*")
                         if path.suffix in {".ts", ".tsx", ".css"} and path.is_file()))
-    files.extend([assets / "index.html", *bundles])
+    # The logo sources travel with the frontend, so a rebuild from the ZIP keeps them.
+    files.extend(sorted((ROOT / "webui" / "public").glob("logo-*.png")))
+    files.extend([assets / "index.html", notices, *bundles, *logos])
     files.extend(sorted((ROOT / "bridge").glob("*.py")))
     if any(not path.is_file() or path.resolve() != path for path in files):
         raise ValueError("发布清单包含缺失的文件或符号链接。")

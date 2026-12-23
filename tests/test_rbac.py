@@ -9,9 +9,9 @@ from pathlib import Path, PurePath, PureWindowsPath
 import pytest
 from pydantic import ValidationError
 
-from bridge.config import Config, load_config
-from bridge.domain import InboundMessage, Role, RoleBinding, WeComIdentity
-from bridge.platform_paths import SYSTEM_TEMP
+from bridge.config import Config, load_config, private_directories
+from bridge.domain import InboundMessage, PathResource, Role, RoleBinding, WeComIdentity
+from bridge.platform_paths import DEFAULT_HOME, LEGACY_HOME, SYSTEM_TEMP
 from bridge.policy import ResourceDecision, make_permissions, permitted
 from bridge.review import ReviewDecision
 from bridge.service import Bridge, reply_style_body, write_paths
@@ -152,19 +152,21 @@ def test_chat_roles_only_allow_assigned_resources(tmp_path):
 
 def test_shell_switch_permission_independent_of_file_operations(tmp_path):
     account = sample_account()
+    _, repo = configure_sample(account, tmp_path)
+    # A shell tool names its own working directory; reading and editing stay with the path resources.
+    account.access.resources["repo-switch"].workdir = str(repo)
     switch = ResourceDecision(resources=["repo-switch"], reason_code="classified")
     combined = ResourceDecision(resources=["repo-switch", "repo-files"], reason_code="classified")
-    repo = account.access.resources["repo-files"].path
     for decision in (switch, combined):
         permissions = make_permissions(account, decision, tmp_path, tmp_path / "artifacts", tmp_path / "tmp")
         granted = {(rule["action"], rule["resource"]) for rule in permissions if rule["effect"] == "allow"}
         assert ("shell", "git switch test") in granted
-        pattern = Path(repo).as_posix() + "/*"
+        pattern = repo.as_posix() + "/*"
         assert ("external_directory", pattern) in granted
         assert (("read", pattern) in granted) == (decision is combined)
         assert ("edit", pattern) not in granted
         assert ("skill", "calculator") not in granted
-        assert write_paths(account, decision) == [repo]
+        assert write_paths(account, decision) == [str(repo)]
 
 
 def test_builtin_tool_permissions_are_selected_as_explicit_resources(tmp_path):
@@ -192,6 +194,9 @@ def test_builtin_tool_permissions_are_selected_as_explicit_resources(tmp_path):
     ("/etc", ["read"]),
     ("~/.wnab/config", ["read"]),
     ("~/.wnab/state/bridge.sqlite", ["write"]),
+    ("~/.yqcloud-bot-bridge/config", ["read"]),
+    ("~/.yqcloud-bot-bridge/state/bridge.sqlite", ["write"]),
+    ("~/.yqcloud-bot-bridge", ["read"]),
 ])
 def test_file_resource_rejects_out_of_bounds_paths_and_modes(path, modes):
     account = sample_account().model_copy(update={"enabled": False})
@@ -203,13 +208,32 @@ def test_file_resource_rejects_out_of_bounds_paths_and_modes(path, modes):
         Config.model_validate(config)
 
 
+def test_former_home_keeps_its_private_directories_closed(tmp_path):
+    """The former default home is no longer the default, yet its private subdirectories stay ungrantable."""
+    assert DEFAULT_HOME.name == ".wnab" and LEGACY_HOME.name == ".yqcloud-bot-bridge"
+    root = tmp_path.resolve()
+    private = private_directories(root, root)
+    assert {path.name for path in private} == {"config", "state", "conversations", "logs", "run"}
+    assert {path.parent for path in private} == {root, DEFAULT_HOME, LEGACY_HOME}
+    # Here the user directory itself is the allowed root, so only the private-directory check can refuse.
+    for rejected in ("~/.yqcloud-bot-bridge/config/accounts.yaml", "~/.yqcloud-bot-bridge/state", "~/.yqcloud-bot-bridge"):
+        with pytest.raises(ValueError, match="私有目录"):
+            Config._resource_path("resource", rejected, root, root, Path.home().resolve())
+    kept = Config._resource_path("resource", "~/.yqcloud-bot-bridge/workspace", root, root, Path.home().resolve())
+    assert kept == str(LEGACY_HOME / "workspace")  # 普通子目录不受影响，旧 home 仍可整体沿用。
+
+
 def test_root_resources_keep_private_paths_and_other_sessions_denied(tmp_path):
     account = sample_account()
-    ids = ["workspace-files", "project-code-files", "agents-files", "system-temp-files"]
+    ids = ["workspace-files", "former-code-files", "agents-files", "system-temp-files"]
     assert not set(ids).intersection(account.access.roles["chat"].resources)
     docs = tmp_path / "work"
     app_home = tmp_path / "app"
     account.access.resources["workspace-files"].path = str(docs)
+    # The external root of configurations written before the rename stays a valid resource.
+    account.access.resources["former-code-files"] = PathResource.model_validate({
+        "kind": "path", "description": "升级前登记的外部代码目录",
+        "path": str(Path.home().resolve() / "code" / "hand"), "modes": ["read", "write"]})
     directory = docs / "conversations/account/chat"
     artifacts = directory / "tasks/task/artifacts"
     temporary = directory / "tasks/task/tmp"
@@ -217,14 +241,16 @@ def test_root_resources_keep_private_paths_and_other_sessions_denied(tmp_path):
     rules = make_permissions(account, ResourceDecision(resources=ids, reason_code="classified"),
                              directory, artifacts, temporary, data_root=docs, app_home=app_home, config_file=config_file)
 
-    for path in (docs / "report.txt", Path.home().resolve() / "code/projects/repo/file.txt", SYSTEM_TEMP / "scratch.txt"):
+    for path in (docs / "report.txt", Path.home().resolve() / "code/hand/repo/file.txt", SYSTEM_TEMP / "scratch.txt"):
         assert effect(rules, "read", path) == "allow"
         assert effect(rules, "edit", path) == "allow"
     assert effect(rules, "read", Path.home() / ".agents/skills/example/SKILL.md") == "allow"
     assert effect(rules, "edit", Path.home() / ".agents/skills/example/SKILL.md") == "deny"
     assert effect(rules, "skill", "example") == "deny"
     for path in (Path("/etc/hosts"), docs / "config/accounts.yaml", app_home / "state/bridge.sqlite", config_file,
-                 app_home / "logs/bridge.log", app_home / "run/admin.json", docs / "conversations/other-account/chat/report.txt"):
+                 app_home / "logs/bridge.log", app_home / "run/admin.json", docs / "conversations/other-account/chat/report.txt",
+                 DEFAULT_HOME / "config/accounts.yaml", DEFAULT_HOME / "state/bridge.sqlite",
+                 LEGACY_HOME / "config/accounts.yaml", LEGACY_HOME / "state/bridge.sqlite"):
         assert effect(rules, "read", path) == "deny"
         assert effect(rules, "edit", path) == "deny"
     assert effect(rules, "read", directory / "notes.txt") == "allow"
@@ -242,7 +268,7 @@ def test_empty_role_allows_workspace_reads_and_denies_ungranted_paths(tmp_path):
     assert effect(rules, "read", "context.txt") == "allow"
     assert effect(rules, "edit", directory / "context.txt") == "deny"
     assert effect(rules, "execute", "*") == "deny"
-    for path in ("../other-chat/context.txt", Path("/etc/hosts"), Path.home() / "code/projects/repo/file.txt",
+    for path in ("../other-chat/context.txt", Path("/etc/hosts"), Path.home() / "code/hand/repo/file.txt",
                  Path.home() / ".agents/skills/example/SKILL.md", SYSTEM_TEMP / "unrequested.txt"):
         assert effect(rules, "read", path) == "deny"
         assert effect(rules, "edit", path) == "deny"
@@ -664,7 +690,7 @@ def test_style_file_inside_any_bot_cli_directory_is_not_inlined(tmp_path):
             "id": "wecom-other", "bot_id": "other-bot", "enabled": False,
             "wecom_identity": WeComIdentity(cli="wecom-cli", config_dir=str(cli_dir)),
         })
-        other.access.resources["workspace-files"].path = str(root)
+        configure_sample(other, tmp_path)
         config = Config(data_root=str(root), accounts=[account, other])
         store = Store(tmp_path / "bridge.sqlite")
         opencode = RecordingOpenCode()

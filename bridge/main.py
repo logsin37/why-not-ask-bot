@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from .config import load_config
 from .domain import Account, InboundMessage, RoleBinding
 from .opencode import OpenCode
-from .platform_paths import HOME_ENV, directory_lock, private_directory, resolve_home
+from .platform_paths import HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home
 from .review import Reviewer
 from .service import Bridge
 from .store import Store, role_binding
@@ -145,8 +145,8 @@ async def run(config, store, key, secrets):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="企微多账号 OpenCode 桥接")
-    parser.add_argument("--home", help=f"应用目录，优先于 {HOME_ENV}，默认 ~/.wnab")
+    parser = argparse.ArgumentParser(description="何不问智械 Why Not Ask Bot：企微多账号 OpenCode 桥接")
+    parser.add_argument("--home", help=f"应用目录，优先于 {HOME_ENV}（旧变量 {LEGACY_HOME_ENV} 仍可识别），默认 ~/.wnab")
     parser.add_argument("--config", type=Path, help="配置文件，默认使用应用目录下的 config/accounts.yaml")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-config", action="store_true", help="仅校验配置，不要求环境变量或建立连接")

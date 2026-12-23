@@ -8,7 +8,7 @@ from pydantic import AnyHttpUrl, Field, PrivateAttr, SecretStr, ValidationInfo, 
 from ruamel.yaml import YAML, YAMLError
 
 from .domain import Account, EnvName, McpResource, PathResource, SkillResource, StrictModel, ToolResource, read_secret
-from .platform_paths import DEFAULT_HOME, SYSTEM_TEMP, resolve_home
+from .platform_paths import DEFAULT_HOME, LEGACY_HOME, SYSTEM_TEMP, resolve_home
 
 MODEL = r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+(?:#[a-zA-Z0-9_.-]+)?"
 FILE_ACTIONS = {"read", "edit", "glob", "grep", "list", "patch", "write", "apply_patch", "external_directory"}
@@ -45,7 +45,9 @@ def inside(path: Path, base: Path) -> bool:
 
 
 def private_directories(root: Path, app_home: Path) -> tuple[Path, ...]:
-    paths = {base / name for base in (root, app_home, DEFAULT_HOME) for name in ("config", "state", "conversations", "logs", "run")}
+    """The bridge's own subdirectories: never granted, whichever home (current, configured or former) holds them."""
+    paths = {base / name for base in (root, app_home, DEFAULT_HOME, LEGACY_HOME)
+             for name in ("config", "state", "conversations", "logs", "run")}
     return tuple(sorted(paths))
 
 
@@ -79,7 +81,8 @@ class ClassifierConfig(StrictModel):
 
 class OpenCodeConfig(StrictModel):
     cli: str = Field(default="opencode", min_length=1, max_length=4096)
-    default_model: str = "provider/model"
+    # A public OpenCode Zen model; YAML replaces it with the model the local OpenCode service actually offers.
+    default_model: str = "opencode/deepseek-v4.1-flash-free"
     complex_model: str | None = None  # Accepted for compatibility with older startup YAML.
     timeout: float = Field(default=900, ge=10, le=7200)
 
@@ -146,7 +149,7 @@ class Config(StrictModel):
         if absolute_path(str(self.home)) != self.home:
             raise ValueError("应用 home 不能使用符号链接。")
         home = Path.home().resolve()
-        code = home / "code" / "projects"
+        code = home / "code" / "hand"
         skills = home / ".agents"
         if (not any(inside(root, base) for base in (home, SYSTEM_TEMP))
                 or any(root.is_relative_to(base) for base in (code, skills))

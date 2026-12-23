@@ -372,7 +372,11 @@ def test_source_zip_contains_web_assets_and_no_runtime_files(tmp_path):
                             check=True, text=True, capture_output=True)
     with ZipFile(result.stdout.strip()) as archive:
         files = {name.split("/", 1)[1] for name in archive.namelist()}
-        assert {"start.py", "requirements.lock", "bridge/web/dist/index.html", "webui/package-lock.json"} <= files
+        assert {"start.py", "requirements.lock", "bridge/web/dist/index.html", "webui/package-lock.json",
+                "README.md", "AGENTS.md", "AI_INSTALL.md", "LICENSE", "deploy/wnab.service",
+                "bridge/web/dist/THIRD_PARTY_LICENSES.md"} <= files
+        for size in admin.LOGO_SIZES:
+            assert {f"webui/public/logo-{size}.png", f"bridge/web/dist/logo-{size}.png"} <= files
         assert any(name.startswith("bridge/web/dist/assets/") and name.endswith(".js") for name in files)
         html = next(name for name in archive.namelist() if name.endswith("bridge/web/dist/index.html"))
         for path in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', archive.read(html).decode()):

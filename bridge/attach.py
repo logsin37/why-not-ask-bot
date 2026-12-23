@@ -372,7 +372,7 @@ def launch(file: str) -> int:
 
 def main(argv=None) -> int:
     """``python -m bridge.attach`` 与控制台脚本的入口：显示用法；登记只经由任务启动器。"""
-    parser = argparse.ArgumentParser(prog="why-not-ask-bot-attach",
+    parser = argparse.ArgumentParser(prog="wnab-attach",
                                      description="登记桥接任务的附件。本命令由桥接器为每个任务生成的启动器调用，不接受参数。")
     parser.add_argument("args", nargs="*", help="不接受任何参数")
     args = parser.parse_args(argv)

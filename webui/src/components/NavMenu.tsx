@@ -17,7 +17,14 @@ import { GROUP_OF, navigate, type Route } from '../router';
 
 const { Text } = Typography;
 
-export const BRAND = 'Why Not Ask Bot';
+/** Shown in the console: the Chinese name first, the English name below it in the brand block. */
+export const BRAND = '何不问智械';
+export const BRAND_EN = 'Why Not Ask Bot';
+
+/** Sizes published as webui/public/logo-<size>.png; the Python console serves each at the site root. */
+export type LogoSize = 16 | 32 | 48 | 64 | 128 | 180 | 192 | 256 | 512;
+
+export const logoUrl = (size: LogoSize) => `/logo-${size}.png`;
 
 export const NAV_ITEMS: MenuProps['items'] = [
   { key: '/', icon: <DashboardOutlined />, label: '总览' },
@@ -65,11 +72,26 @@ export function NavMenu({ route, onNavigate, style }: { route: Route; onNavigate
   );
 }
 
+/** The product logo; a missing file (a build without webui/public) falls back to the robot icon. */
+export function Logo({ size, className, alt }: { size: LogoSize; className?: string; alt?: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <RobotOutlined className={className} />;
+  return (
+    <img className={className} src={logoUrl(size)} width={size} height={size} alt={alt ?? ''} onError={() => setFailed(true)} />
+  );
+}
+
+/** Shared by the desktop sider and the mobile navigation drawer. */
 export function Brand({ collapsed = false }: { collapsed?: boolean }) {
   return (
     <div className={collapsed ? 'brand brand-collapsed' : 'brand'}>
-      <RobotOutlined className="brand-icon" />
-      {!collapsed && <Text className="brand-text">{BRAND}</Text>}
+      <Logo size={48} className="brand-logo" alt="" />
+      {!collapsed && (
+        <span className="brand-names">
+          <Text className="brand-text">{BRAND}</Text>
+          <Text className="brand-subtext">{BRAND_EN}</Text>
+        </span>
+      )}
     </div>
   );
 }

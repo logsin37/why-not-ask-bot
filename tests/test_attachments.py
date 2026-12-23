@@ -335,7 +335,7 @@ def test_stage_rejects_small_oversize_and_changed_files(tmp_path, monkeypatch):
 def test_cli_entrypoint_shows_help_and_refuses_direct_use():
     root = Path(__file__).resolve().parents[1]
     helped = subprocess.run([sys.executable, "-m", "bridge.attach", "--help"], cwd=root, capture_output=True, text=True)
-    assert helped.returncode == 0 and "why-not-ask-bot-attach" in helped.stdout
+    assert helped.returncode == 0 and "wnab-attach" in helped.stdout
     refused = subprocess.run([sys.executable, "-m", "bridge.attach"], cwd=root, capture_output=True, text=True)
     assert refused.returncode == 2 and "attach" in refused.stderr and "不接受参数" in refused.stderr
     extra = subprocess.run([sys.executable, "-m", "bridge.attach", "x"], cwd=root, capture_output=True, text=True)

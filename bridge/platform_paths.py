@@ -7,11 +7,15 @@ from pathlib import Path
 
 DEFAULT_HOME = Path.home().resolve() / ".wnab"
 HOME_ENV = "WNAB_HOME"
+# Renamed releases still honour the former variable and keep the former home's private directories closed.
+LEGACY_HOME_ENV = "YQCLOUD_BOT_BRIDGE_HOME"
+LEGACY_HOME = Path.home().resolve() / ".yqcloud-bot-bridge"
 SYSTEM_TEMP = Path(tempfile.gettempdir() if os.name == "nt" else "/tmp").resolve()
 
 
 def resolve_home(value: str | None = None) -> Path:
-    path = Path(value or os.environ.get(HOME_ENV) or DEFAULT_HOME).expanduser()
+    """``--home`` wins, then WNAB_HOME, then the former YQCLOUD_BOT_BRIDGE_HOME, then ~/.wnab."""
+    path = Path(value or os.environ.get(HOME_ENV) or os.environ.get(LEGACY_HOME_ENV) or DEFAULT_HOME).expanduser()
     if not path.is_absolute() or path.resolve() != path or Path.home().resolve().is_relative_to(path):
         raise ValueError("应用 home 必须是专用的绝对目录，不能使用符号链接或整个用户目录。")
     return path

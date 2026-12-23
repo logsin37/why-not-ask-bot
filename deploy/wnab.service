@@ -1,5 +1,5 @@
 [Unit]
-Description=Why Not Ask Bot and local Web management
+Description=Why Not Ask Bot (wnab) bridge and local Web management
 
 [Service]
 Type=simple

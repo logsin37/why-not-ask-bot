@@ -27,6 +27,8 @@ from .store import Store
 
 log = logging.getLogger(__name__)
 ASSETS = Path(__file__).with_name("web") / "dist"
+# Logo files published by the frontend as webui/public/logo-<size>.png; only these are served.
+LOGO_SIZES = (16, 32, 48, 64, 128, 180, 192, 256, 512)
 SECURITY_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                     "X-Content-Type-Options": "nosniff"}
 CSP = ("default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
@@ -217,11 +219,17 @@ def application(manager, token, config: AdminConfig):
         csp = f"{CSP}; style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'"
         return web.Response(text=html, content_type="text/html", headers={"Content-Security-Policy": csp})
 
-    async def asset(request):
-        path = ASSETS / "assets" / request.match_info["name"]
+    def send(path: Path):
         if path.resolve() != path or not path.is_file():
             raise web.HTTPNotFound()
         return web.FileResponse(path)
+
+    async def asset(request):
+        return send(ASSETS / "assets" / request.match_info["name"])
+
+    async def logo(request):
+        # The route matches the published sizes only, so the file name never comes from the client.
+        return send(ASSETS / f"logo-{request.match_info['size']}.png")
 
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
@@ -229,6 +237,7 @@ def application(manager, token, config: AdminConfig):
                   "/task-queue"):
         app.router.add_get(route, page)
     app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
+    app.router.add_get("/logo-{size:(?:" + "|".join(map(str, LOGO_SIZES)) + r")}\.png", logo)
     return app
 
 
