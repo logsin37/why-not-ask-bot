@@ -220,8 +220,8 @@ def test_review_api_shows_the_reviewer_and_filters_by_it(tmp_path, upstream):
     asyncio.run(record())
 
     async def scenario():
-        headers = {"Authorization": "Bearer fixture-token"}
         async with support.client(manager) as browser:
+            headers = browser.auth
             page = await (await browser.get("/api/reviews", headers=headers)).json()
             assert [(item["id"], item["reviewer_code"], item["reviewer_name"], item["outcome"]) for item in page["items"]] == [
                 (4, *DEFAULT, "error"), (3, *DEFAULT, "allow"), (2, None, None, "error"), (1, *STRICT, "allow")]

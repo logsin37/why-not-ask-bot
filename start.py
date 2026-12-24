@@ -11,9 +11,7 @@ import urllib.request
 import venv
 import webbrowser
 from pathlib import Path
-from urllib.error import HTTPError
 
-from bridge.admin_auth import BASIC_CHALLENGE
 from bridge.platform_paths import HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home
 
 
@@ -38,23 +36,19 @@ def prepare():
 
 
 def manager_url(home):
+    """本机管理页地址：run/admin.json 记的端口上有管理服务应答、实例标识一致时返回，否则 None。"""
     try:
         info = json.loads((home / "run" / "admin.json").read_text(encoding="utf-8"))
-        port, token = info["port"], info.get("token")
-        basic = info.get("auth") == "basic"
-        if type(port) is not int or not 1 <= port <= 65535 or (not basic and not isinstance(token, str)):
+        port, instance = info["port"], info["instance"]
+        if type(port) is not int or not 1 <= port <= 65535 or not isinstance(instance, str):
             return None
         url = f"http://127.0.0.1:{port}"
-        headers = {} if basic else {"Authorization": f"Bearer {token}"}
-        request = urllib.request.Request(f"{url}/api/status", headers=headers)
+        # 探活不带任何凭据：实例标识是公开的随机值，只用来确认端口上应答的就是写下运行文件的那个进程。
+        request = urllib.request.Request(f"{url}/healthz")
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(request, timeout=0.5) as response:
-                if not basic and response.status == 200 and "running" in json.load(response):
-                    return f"{url}/#{token}"
-        except HTTPError as error:
-            error.close()
-            if basic and error.code == 401 and error.headers.get("WWW-Authenticate") == BASIC_CHALLENGE:
+        with opener.open(request, timeout=0.5) as response:
+            body = json.load(response)
+            if response.status == 200 and isinstance(body, dict) and body.get("instance") == instance:
                 return f"{url}/"
     except (ValueError, OSError, KeyError, TypeError):
         pass
@@ -65,7 +59,7 @@ def open_manager(url, browser):
     if browser and webbrowser.open(url):
         print("已打开何不问智械 Why Not Ask Bot 本机管理页。")
     else:
-        print(f"本机管理链接（仅自己使用）：{url}")
+        print(f"本机管理页地址（用配置的管理员用户名和密码登录）：{url}")
 
 
 def launch(home, browser):
@@ -85,6 +79,10 @@ def launch(home, browser):
 
 def launch_background(home, browser):
     home = private_directory(home)
+    # 依赖已就绪：先把启动配置读一遍，缺少管理台登录凭据这类问题在这里直接说明，不等后台进程失败。
+    from bridge.settings import load_settings
+
+    load_settings(home / "config" / "settings.yaml", home=home)
     options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
                if os.name == "nt" else {"start_new_session": True})
     log_path = private_directory(home / "logs") / "launcher.log"

@@ -8,16 +8,16 @@ import re
 import secrets
 import sqlite3
 import tempfile
-from hmac import compare_digest
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from aiohttp import web
 from pydantic import ValidationError
 
-from .admin_auth import BASIC_CHALLENGE, matches_basic
+from .admin_auth import LOGIN_PATH, STORE_FAILURES, bearer, register as register_auth, unauthorized, unavailable
 from .admin_config import register as register_config
 from .admin_lifecycle import register_lifecycle
+from .admin_sessions import SessionStore
 from .admin_views import register_views
 from .config import MODEL
 from .crypto import Vault
@@ -39,6 +39,8 @@ CSP = ("default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 MODEL_STARTUP_RETRY_DELAYS = (1, 2, 4, 8, 15)
+# 登录页和其余页面路由一样返回前端入口页；页面壳与静态资源公开，数据接口一律要令牌。
+LOGIN_PAGE = "/login"
 
 
 class ExecutionModelUnavailable(ValueError):
@@ -92,6 +94,7 @@ class Manager:
         self.settings: Settings | None = None
         self.skills_dir: Path | None = None  # 本机 Skill 目录；None 时用 ~/.agents/skills
         self._repository: Repository | None = None
+        self._sessions: SessionStore | None = None
 
     def vault(self) -> Vault:
         if self.settings is None:
@@ -108,8 +111,15 @@ class Manager:
                                                root=settings.root, app_home=self.home, skills_dir=self.skills_dir)
         return self._repository
 
+    @property
+    def sessions(self) -> SessionStore:
+        """管理登录的会话表：与状态库共用 bridge.sqlite，单独一张表；打开（建表）见 prepare_sessions。"""
+        if self._sessions is None:
+            self._sessions = SessionStore(state_directory(self.home) / "bridge.sqlite")
+        return self._sessions
+
     def initialize(self) -> None:
-        """管理台启动时的初始化：加载启动配置，打开配置仓储（建库、迁移配置表、补上默认提示词）。
+        """管理台启动时的初始化：加载启动配置，打开配置仓储（建库、迁移配置表、补上默认提示词）和会话表。
 
         只启动管理台、还没打开任何页面时也已完成，不必等第一个请求。状态库打不开时管理台照常启动，
         原因写进日志，配置接口在修复前返回错误。
@@ -119,6 +129,7 @@ class Manager:
             self.repository()
         except (OSError, sqlite3.Error, ValueError) as error:
             log.error("配置仓储未能初始化，配置接口在修复前不可用：%s", error_message(error))
+        prepare_sessions(self)
 
     def close(self) -> None:
         if self._repository is not None:
@@ -226,14 +237,24 @@ def error_message(error):
     return f"后台操作失败：{type(error).__name__}。"
 
 
-def application(manager, token, settings: Settings):
+def prepare_sessions(manager) -> None:
+    """打开管理登录的会话表（建表，状态库文件不存在时一并创建）。
+
+    管理服务启动和搭建应用时各调用一次。打不开时原因写进日志，管理服务照常启动；
+    修复之前登录和受保护接口都返回 503。
+    """
+    try:
+        manager.sessions.prepare()
+    except STORE_FAILURES as error:
+        log.error("管理登录的会话表未能初始化，修复前无法登录管理台：%s", error_message(error))
+
+
+def application(manager, settings: Settings, *, instance: str | None = None):
+    """本机管理服务的应用。instance 是 /healthz 回给启动器的公开实例标识，省略时在这里生成。"""
     config = settings.admin
-    basic_credentials = None
-    if config.password is not None:
-        basic_credentials = f"{config.username}:{config.password.get_secret_value()}".encode()
     public_origin = str(config.public_origin).removesuffix("/") if config.public_origin else ""
     public_host = public_origin.removeprefix("https://")
-    bearer = f"Bearer {token}".encode()
+    instance = instance or secrets.token_urlsafe(16)
 
     def same_origin(request, expected_origin):
         """写请求以通过校验的 Host 确定源；命令行客户端可省略浏览器请求头。"""
@@ -243,8 +264,6 @@ def application(manager, token, settings: Settings):
         site = request.headers.get("Sec-Fetch-Site")
         if site is not None and site not in ("same-origin", "none"):
             raise web.HTTPForbidden()
-        if request.method != "DELETE" and request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType(text="写接口只接受 application/json 的 JSON 正文。")
 
     @web.middleware
     async def security(request, handler):
@@ -259,14 +278,21 @@ def application(manager, token, settings: Settings):
                 raise web.HTTPForbidden()
             if request.method in WRITE_METHODS:
                 same_origin(request, origin)
-
-            api_request = request.path.startswith("/api/")
-            supplied = request.headers.get("Authorization", "")
-            if basic_credentials is not None:
-                if not matches_basic(supplied, basic_credentials):
-                    raise web.HTTPUnauthorized(headers={"WWW-Authenticate": BASIC_CHALLENGE})
-            elif api_request and not compare_digest(supplied.encode(errors="replace"), bearer):
-                raise web.HTTPUnauthorized()
+            # /api/ 一律要有效的 Bearer 令牌，只有登录接口本身例外；页面壳和静态资源公开。
+            # 先验令牌再看正文类型：合法来源下凭据不对的请求一律 401，读不读正文都一样。
+            if request.path.startswith("/api/") and not (request.method == "POST" and request.path == LOGIN_PATH):
+                token = bearer(request)
+                if token is None:
+                    raise unauthorized()
+                try:
+                    valid = await asyncio.to_thread(manager.sessions.verify, token)
+                except STORE_FAILURES as error:
+                    raise unavailable(error) from None
+                if not valid:
+                    raise unauthorized()
+            if (request.method in WRITE_METHODS and request.method != "DELETE"
+                    and request.content_type != "application/json"):
+                raise web.HTTPUnsupportedMediaType(text="写接口只接受 application/json 的 JSON 正文。")
 
             response = await handler(request)
         except web.HTTPException as error:
@@ -283,11 +309,13 @@ def application(manager, token, settings: Settings):
         except FileNotFoundError:
             raise web.HTTPServiceUnavailable(text="缺少管理页构建产物，请使用发布 ZIP 或运行 npm --prefix webui run build。") from None
         nonce = secrets.token_urlsafe(24)
-        auth_mode = "basic" if basic_credentials is not None else "token"
-        html = html.replace('name="bridge-auth" content="token"', f'name="bridge-auth" content="{auth_mode}"')
         html = html.replace("__BRIDGE_CSP_NONCE__", nonce)
         csp = f"{CSP}; style-src 'self' 'nonce-{nonce}'; style-src-attr 'unsafe-inline'"
         return web.Response(text=html, content_type="text/html", headers={"Content-Security-Policy": csp})
+
+    async def health(_):
+        # 启动器据此核对本机端口上应答的是不是写下 run/admin.json 的那个进程；这里只回公开的实例标识，不碰令牌。
+        return web.json_response({"instance": instance})
 
     def send(path: Path):
         if path.resolve() != path or not path.is_file():
@@ -301,18 +329,21 @@ def application(manager, token, settings: Settings):
         # The route matches the published sizes only, so the file name never comes from the client.
         return send(ASSETS / f"logo-{request.match_info['size']}.png")
 
+    prepare_sessions(manager)
     app = web.Application(middlewares=[security])
     register_views(app, manager, error_message)
+    register_auth(app, manager, settings)
     register_config(app, manager, error_message)
     # 桥接 worker 的启动与重启由 admin_lifecycle 提供：这两条路由只能注册一次，先注册的会遮住后面的。
     register_lifecycle(app, manager, error_message)
     # 页面路由与前端 router.ts 一一对应（配置页直接刷新地址栏也要能打开应用）；
     # 旧版顶级 /settings 已并入系统管理，不再提供。
-    for route in ("/", "/bots", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments",
+    for route in ("/", LOGIN_PAGE, "/bots", "/reviews", "/inbound", "/sessions", "/im-users", "/attachments",
                   "/system-settings", "/scheduled-tasks", "/task-queue", "/configuration-guide",
                   "/models", "/prompts", "/intent-review", "/resources", "/roles"):
         app.router.add_get(route, page)
-    app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css)}", asset)
+    app.router.add_get("/healthz", health)
+    app.router.add_get(r"/assets/{name:[a-zA-Z0-9_-]+\.(?:js|css|webp)}", asset)
     # aiohttp treats everything outside {} as literal text, so the suffix is a plain ".png".
     app.router.add_get("/logo-{size:(?:" + "|".join(map(str, LOGO_SIZES)) + ")}.png", logo)
     return app
@@ -323,19 +354,16 @@ async def serve(home: Path, *, start_bridge=False):
     run_dir = private_directory(private_directory(home) / "run")
     with directory_lock(run_dir, "admin.lock"):
         manager = Manager(home)
-        manager.initialize()  # 启动即建库、迁移并补上默认提示词，不等第一个请求
-        token = secrets.token_urlsafe(32)
-        runner = web.AppRunner(application(manager, token, manager.settings), access_log=None)
+        manager.initialize()  # 启动即建库、迁移并补上默认提示词，会话表也已就绪，不等第一个请求
+        # 公开的随机实例标识：run/admin.json 记下它，启动器用 /healthz 核对端口上应答的本进程。文件里不再有任何凭据。
+        instance = secrets.token_urlsafe(16)
+        runner = web.AppRunner(application(manager, manager.settings, instance=instance), access_log=None)
         await runner.setup()
         endpoint = run_dir / "admin.json"
         try:
             await web.TCPSite(runner, "127.0.0.1", manager.settings.admin.port).start()
             port = runner.addresses[0][1]
-            if manager.settings.admin.password is not None:
-                info = {"port": port, "auth": "basic"}
-            else:
-                info = {"port": port, "token": token}
-            atomic_write(endpoint, lambda handle: json.dump(info, handle))
+            atomic_write(endpoint, lambda handle: json.dump({"port": port, "instance": instance}, handle))
             async with asyncio.TaskGroup() as tasks:
                 resume = tasks.create_task(manager.resume(start_bridge=start_bridge))
                 await stopping.wait()

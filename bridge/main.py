@@ -4,14 +4,16 @@ import json
 import logging
 import os
 import signal
+import socket
 import sqlite3
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
+from .admin_sessions import SessionStore
 from .crypto import Vault, generate_key
 from .domain import InboundMessage
 from .opencode import OpenCode
-from .platform_paths import HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home
+from .platform_paths import (HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home)
 from .repository import Repository
 from .review import Reviewer
 from .service import Bridge
@@ -42,6 +44,20 @@ def open_repository(settings: Settings) -> Repository:
     vault = Vault(settings.encryption_key.get_secret_value())
     return Repository.open(state_directory(settings.home) / "bridge.sqlite", vault, root=settings.root,
                            app_home=settings.home)
+
+
+def issue_admin_token(settings: Settings) -> str:
+    """wnab --get-token：凭当前系统用户对应用目录的访问权直接签发管理台令牌，不经登录接口，也不用管理密码。
+
+    应用目录和状态目录必须只有当前用户能访问，这就是授权的依据；状态库尚未创建时在这里建好会话表。
+    令牌与网页登录的令牌同一套校验，24 小时后到期，可由 /api/auth/logout 撤销。
+    """
+    private_directory(settings.home)
+    store = SessionStore(state_directory(settings.home) / "bridge.sqlite")
+    store.prepare()
+    token, _ = store.issue(username=settings.admin.username, source="cli", user_agent="wnab --get-token",
+                           peer="local", hostname=socket.gethostname())
+    return token
 
 
 def manage_access(settings: Settings, args) -> None:
@@ -127,7 +143,7 @@ def opencode_client(settings: Settings) -> OpenCode:
 async def bridge_runtime(runtime: Runtime, store: Store, repository: Repository):
     # 审核器、模型接入、提示词与超时在每次审核开始时按这条消息所属的会话从状态库读快照（见 Reviewer）；
     # 管理密码和各 Bot 的 Secret 列入审核记录的脱敏清单。
-    password = runtime.settings.admin.password.get_secret_value() if runtime.settings.admin.password else ""
+    password = runtime.settings.admin.password.get_secret_value()
     reviewer = Reviewer(store=store, message_loader=repository.review_snapshot,
                         credentials=(password, *runtime.secrets.values()))
     bridge = Bridge(runtime, store, reviewer, opencode_client(runtime.settings))
@@ -154,6 +170,8 @@ def main():
                       help="给 direct（私聊）或 group（群聊）会话指定角色；会话尚未出现时也可以先指定")
     mode.add_argument("--access-clear", nargs=3, metavar=("ACCOUNT", "SCOPE", "ID"), help="清除会话的角色覆盖")
     mode.add_argument("--generate-key", action="store_true", help="生成一把新的 encryption_key 并退出")
+    mode.add_argument("--get-token", action="store_true",
+                      help="签发一个管理台访问令牌并输出到标准输出，24 小时内有效；供有权访问应用目录的本机自动化使用")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     os.umask(0o077)
@@ -168,6 +186,9 @@ def main():
         settings = load_settings(path.expanduser(), home=home)
         if manage:
             manage_access(settings, args)
+            return 0
+        if args.get_token:
+            print(issue_admin_token(settings))  # 标准输出只有这一行令牌；出错时的说明都走标准错误。
             return 0
         if args.check_config:
             repository = open_repository(settings)

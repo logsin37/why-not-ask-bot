@@ -47,7 +47,7 @@ import type {
   TaskQueueFilter,
   TaskQueueRow,
 } from './types';
-import type { AuthState } from './auth';
+import { clearSession, getSession, isAccessToken, redirectToLogin, type LoginResult } from './auth';
 
 export interface RequestOptions {
   signal?: AbortSignal;
@@ -60,6 +60,12 @@ export interface PageQuery {
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
+/** Credentials of the login form, sent as JSON. */
+export interface LoginInput {
+  username: string;
+  password: string;
+}
+
 /** Query parameters are any plain object of string / number / boolean / null / undefined values. */
 
 export class ApiError extends Error {
@@ -70,12 +76,6 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
   }
-}
-
-let auth: AuthState = { mode: 'basic' };
-
-export function configureAuth(next: AuthState): void {
-  auth = next;
 }
 
 export function isAbortError(error: unknown): boolean {
@@ -104,11 +104,7 @@ function detailOf(payload: unknown): string {
 
 function describe(status: number, payload: unknown): string {
   const detail = detailOf(payload);
-  if (status === 401) {
-    return auth.mode === 'basic'
-      ? '登录认证失败，请重新打开管理页并输入用户名和密码。'
-      : '管理链接已失效，请重新运行 start.py 打开本机管理页。';
-  }
+  if (status === 401) return '登录状态无效或已过期，请重新登录。';
   if (status === 403) return '请求被管理后台拒绝（403），请确认访问地址与登录状态。';
   if (status === 404) return detail || '未找到请求的记录或接口（404）。';
   if (status === 405) return detail || '管理后台不支持这个操作（HTTP 405），请确认后端版本是否提供该接口。';
@@ -125,7 +121,7 @@ export async function request<T>(path: string, { signal, query }: RequestOptions
 }
 
 /** Authenticated GET for binary content. The browser never loads attachment URLs directly, so the
- *  Bearer token (token mode) travels in the header and error bodies still arrive as ApiError. */
+ *  Bearer token travels in the header and error bodies still arrive as ApiError. */
 export async function requestBlob(path: string, options?: RequestOptions): Promise<Blob> {
   const response = await send(path, { ...options, accept: '*/*' });
   const blob = await response.blob();
@@ -160,43 +156,79 @@ export async function mutate<T = undefined>(path: string, method: HttpMethod, bo
   }
 }
 
-function authHeaders(accept: string): Record<string, string> {
-  const headers: Record<string, string> = { Accept: accept };
-  if (auth.mode === 'token') {
-    if (!auth.token) throw new ApiError('缺少管理令牌，请重新运行 start.py 打开本机管理页。', 401);
-    headers.Authorization = `Bearer ${auth.token}`;
-  }
-  return headers;
-}
-
 interface SendOptions extends RequestOptions {
   query?: object;
   accept: string;
   method?: HttpMethod;
   /** JSON request body; when omitted no body and no content type are sent. */
   body?: unknown;
+  /** Sign-in request: sent without a session, and a 401 is an ordinary failure instead of the end of a session. */
+  anonymous?: boolean;
+  /**
+   * Sign-out of exactly this session: the token read when the visitor clicked. A session another tab
+   * started meanwhile is then neither sent nor, on success, dropped.
+   */
+  token?: string;
 }
 
-async function send(path: string, { signal, query, accept, method = 'GET', body }: SendOptions): Promise<Response> {
+/** The token of the stored session; without one the visitor is sent to the login page. */
+function currentToken(): string {
+  const session = getSession();
+  if (!session) {
+    redirectToLogin();
+    throw new ApiError('请先登录管理台。', 401);
+  }
+  return session.token;
+}
+
+/** A 401 to a protected request: the session that request was sent with is over. */
+function endSession(token: string): never {
+  const gone = clearSession(token);
+  if (gone) redirectToLogin();
+  // Still stored: the browser refused to drop it, or another tab signed in again meanwhile.
+  const message = gone
+    ? '登录状态已失效，请重新登录。'
+    : getSession()?.token === token
+      ? '登录状态已失效，但浏览器不允许清除本机的登录状态，请清除本站点的数据后重新登录。'
+      : '登录状态已在其他标签页更新，请重试。';
+  throw new ApiError(message, 401);
+}
+
+/**
+ * The only place that calls fetch. Every request but the sign-in carries the stored access token as a
+ * Bearer header, and that is the only credential: cookies are never sent. Without a token, or when the
+ * server answers 401, the visitor moves to the login page; a 403 keeps the session, since it only
+ * means the action is not allowed.
+ */
+async function send(path: string, { signal, query, accept, method = 'GET', body, anonymous = false, token: captured }: SendOptions): Promise<Response> {
+  const token = anonymous ? '' : (captured ?? currentToken());
   let response: Response;
   try {
-    const headers = authHeaders(accept);
+    const headers: Record<string, string> = { Accept: accept };
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    // credentials: the session is the Bearer header alone, never a cookie or credentials the browser
+    //   kept from an earlier HTTP Basic login.
+    // redirect: the admin API never redirects; 'error' keeps a login POST body from following a 307/308.
     response = await fetch(buildUrl(path, query), {
       method,
       headers,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      credentials: 'same-origin',
+      credentials: 'omit',
+      redirect: 'error',
       cache: 'no-store',
       signal,
     });
   } catch (error) {
     if (signal?.aborted || isAbortError(error)) throw new DOMException('Aborted', 'AbortError');
-    // Raised here before anything was sent (a missing bearer token): that is not a connection failure.
+    // Raised here before anything was sent (a missing session): that is not a connection failure.
     if (error instanceof ApiError) throw error;
-    throw new ApiError('无法连接到管理后台，请确认管理服务仍在运行。', null);
+    // A refused connection and a rejected redirect both arrive here as a TypeError.
+    throw new ApiError('无法访问管理后台：连接失败，或后台返回了意外的重定向。请确认管理服务仍在运行。', null);
   }
   if (response.ok) return response;
+  // Before reading the body: the console should close as soon as the server has said the session is over.
+  if (!anonymous && response.status === 401) endSession(token);
   const payload: unknown = await response.json().catch(() => undefined);
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   throw new ApiError(describe(response.status, payload), response.status);
@@ -208,9 +240,9 @@ function segment(id: number | string): string {
 
 const GUIDE_FIELDS = ['markdown', 'content', 'text', 'body'];
 
-/** Free text shown in the console never contains the current admin token, whatever the backend sent. */
+/** Free text shown in the console never contains the current access token, whatever the backend sent. */
 function redactToken(text: string): string {
-  const token = auth.mode === 'token' ? auth.token : undefined;
+  const token = getSession()?.token;
   return token ? text.split(token).join('[已隐藏]') : text;
 }
 
@@ -262,6 +294,29 @@ export async function downloadAttachment(id: number | string, name: string, opti
 }
 
 export const api = {
+  /**
+   * POST /api/auth/login: the one request made without a session. A wrong account or password is an
+   * ordinary ApiError (401) for the login page to show; the answer is the access token with its
+   * expiry (Unix seconds), which only the server enforces.
+   */
+  login: async (input: LoginInput): Promise<LoginResult> => {
+    const response = await send('/auth/login', { accept: 'application/json', method: 'POST', body: input, anonymous: true });
+    const payload: unknown = await response.json().catch(() => undefined);
+    const record = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {};
+    if (!isAccessToken(record.access_token)) throw new ApiError('管理后台返回的登录结果无法识别。', response.status);
+    const expires_at = record.expires_at;
+    return {
+      access_token: record.access_token,
+      ...(typeof expires_at === 'number' && Number.isFinite(expires_at) ? { expires_at } : {}),
+    };
+  },
+  /**
+   * POST /api/auth/logout for the given token, the one the visitor had when asking to sign out.
+   * Resolves when the server confirmed the revocation (204). A 401 means that session was already
+   * invalid: send() has then dropped it, and only it. Any other failure rejects and leaves the session
+   * untouched, so the caller never reports a revocation that did not happen.
+   */
+  logout: (token: string) => send('/auth/logout', { accept: 'application/json', method: 'POST', body: {}, token }),
   dashboard: (options?: RequestOptions) => request<DashboardData>('/dashboard', options),
   /** Bridge worker state: the same `running` the account save answers refer to in `restartRequired`. */
   status: (options?: RequestOptions) => request<BridgeStatus>('/status', options),
@@ -365,6 +420,6 @@ export const api = {
   /** Assigns a role to a chat that may not have appeared yet; the backend answers with the session it maps to. */
   setChatRole: (input: ChatRoleInput, options?: RequestOptions) =>
     mutate<ChatRoleResult>('/session-roles', 'POST', input, options),
-  /** Markdown of one configuration guide; never contains the admin token. */
+  /** Markdown of one configuration guide; never contains the current access token. */
   configGuide: (audience: ConfigGuideAudience, options?: RequestOptions) => requestGuide(audience, options),
 };

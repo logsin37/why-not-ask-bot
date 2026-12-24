@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 def build(output: Path) -> Path:
     assets = ROOT / "bridge" / "web" / "dist"
     bundles = sorted(path for path in (assets / "assets").glob("*")
-                     if path.is_file() and path.suffix in {".js", ".css"})
+                     if path.is_file() and path.suffix in {".js", ".css", ".webp"})
     logos = sorted(path for path in assets.glob("logo-*.png") if path.is_file())
     notices = assets / "THIRD_PARTY_LICENSES.md"
     if not (assets / "index.html").is_file() or not notices.is_file() or not any(path.suffix == ".js" for path in bundles):
@@ -33,8 +33,9 @@ def build(output: Path) -> Path:
                                          "LICENSE", "pyproject.toml", "config/settings.example.yaml", "deploy/wnab.service",
                                          "webui/package.json", "webui/package-lock.json", "webui/tsconfig.json",
                                          "webui/vite.config.ts", "webui/index.html", "build_zip.py")]
+    # Keep the login illustration with the frontend sources so a release ZIP can also be rebuilt.
     files.extend(sorted(path for path in (ROOT / "webui" / "src").rglob("*")
-                        if path.suffix in {".ts", ".tsx", ".css"} and path.is_file()))
+                        if path.suffix in {".ts", ".tsx", ".css", ".webp"} and path.is_file()))
     # The logo sources travel with the frontend, so a rebuild from the ZIP keeps them.
     files.extend(sorted((ROOT / "webui" / "public").glob("logo-*.png")))
     files.extend([assets / "index.html", notices, *bundles, *logos])

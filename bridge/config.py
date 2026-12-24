@@ -87,16 +87,24 @@ class OpenCodeConfig(StrictModel):
     timeout: float = Field(default=900, ge=10, le=7200)
 
 
+ADMIN_USERNAME_LIMIT = 128
+ADMIN_PASSWORD_LIMIT = 512
+
+
 class AdminConfig(StrictModel):
+    """旧版账号配置（accounts.yaml）里的 admin 段：只为旧文件仍能原样解析而保留，管理服务不读这一份。"""
+
     port: int = Field(default=0, ge=0, le=65535)
-    username: str = Field(default="admin", min_length=1, max_length=128)
-    password: SecretStr | None = Field(default=None, max_length=512, repr=False, exclude=True)
+    username: str = Field(default="admin", min_length=1, max_length=ADMIN_USERNAME_LIMIT)
+    password: SecretStr | None = Field(default=None, max_length=ADMIN_PASSWORD_LIMIT, repr=False, exclude=True)
     public_origin: AnyHttpUrl | None = None
 
     @field_validator("username")
     @classmethod
-    def validate_username(cls, value: str) -> str:
-        if ":" in value or any(ord(char) < 32 or ord(char) == 127 for char in value) or not value.strip():
+    def validate_username(cls, value: str | None) -> str | None:
+        # 启动配置里用户名可以先写成 null，由 AdminCredentials 报缺；这里对 None 不做检查。
+        if value is not None and (":" in value or any(ord(char) < 32 or ord(char) == 127 for char in value)
+                                  or not value.strip()):
             raise ValueError("管理用户名不能为空、含冒号或控制字符")
         return value
 
@@ -106,7 +114,7 @@ class AdminConfig(StrictModel):
         if value is not None:
             password = value.get_secret_value()
             if not password.strip() or any(ord(char) < 32 or ord(char) == 127 for char in password):
-                raise ValueError("管理密码不能为空白或含控制字符；关闭 Basic 认证请省略 password 或设为 null")
+                raise ValueError("管理密码不能为空白或含控制字符")
         return value
 
     @field_validator("public_origin")
@@ -122,6 +130,24 @@ class AdminConfig(StrictModel):
     def validate_public_access(self):
         if self.public_origin is not None and (self.password is None or self.port == 0):
             raise ValueError("配置 admin.public_origin 时必须同时设置 admin.password 和固定 admin.port")
+        return self
+
+
+class AdminCredentials(AdminConfig):
+    """启动配置 settings.yaml 里的 admin 段：管理台用这对用户名和密码登录，两项都必须填写。
+
+    端口默认 8765，不接受 0（随机端口会让启动器找不到服务）。用户名和密码先声明成可省略，
+    是为了让“没写”和“写成 null”报出同一句说明；校验通过后两项一定都有值。
+    """
+
+    port: int = Field(default=8765, ge=1, le=65535)
+    username: str | None = Field(default=None, min_length=1, max_length=ADMIN_USERNAME_LIMIT)
+    password: SecretStr | None = Field(default=None, max_length=ADMIN_PASSWORD_LIMIT, repr=False, exclude=True)
+
+    @model_validator(mode="after")
+    def require_credentials(self):
+        if self.username is None or self.password is None:
+            raise ValueError("管理台登录必须填写 admin.username 和 admin.password")
         return self
 
 

@@ -20,7 +20,6 @@ from bridge.store import Store
 import support
 
 
-TOKEN = {"Authorization": "Bearer fixture-token"}
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 24
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
 MARKDOWN = "# 标题\n\n**正文**".encode()
@@ -117,21 +116,21 @@ def test_attachment_routes_require_auth_and_report_invalid_input(tmp_path):
                       "/api/attachments/a-0000000000000001/download")
             for route in routes:
                 assert (await browser.get(route)).status == 401
-                assert (await browser.get(route, headers={**TOKEN, "Host": "example.test"})).status == 403
+                assert (await browser.get(route, headers={**browser.auth, "Host": "example.test"})).status == 403
             # 没有状态库（或尚未迁移）时列表为空，文件端点找不到记录。
-            page = await (await browser.get("/api/attachments", headers=TOKEN)).json()
+            page = await (await browser.get("/api/attachments", headers=browser.auth)).json()
             assert page == {"items": [], "total": 0, "page": 1, "page_size": 20}
             for route in routes[1:]:
-                assert (await browser.get(route, headers=TOKEN)).status == 404
+                assert (await browser.get(route, headers=browser.auth)).status == 404
             for query in ("page=0", "page=-1", "page=1.5", "page_size=101", "status=bogus", "chat_type=bogus",
                           "status=" + "x" * 513):
-                response = await browser.get("/api/attachments?" + query, headers=TOKEN)
+                response = await browser.get("/api/attachments?" + query, headers=browser.auth)
                 assert response.status == 400 and (await response.json())["error"]
             for bad_id in ("abc", "a-XYZ", "..%2F..%2Fetc", "a-0000000000000001%2Fpreview"):
-                response = await browser.get(f"/api/attachments/{bad_id}/download", headers=TOKEN)
+                response = await browser.get(f"/api/attachments/{bad_id}/download", headers=browser.auth)
                 assert response.status == 404
-            assert (await browser.post("/api/attachments", json={}, headers=TOKEN)).status == 405
-            assert (await browser.delete("/api/attachments/a-0000000000000001/download", headers=TOKEN)).status == 405
+            assert (await browser.post("/api/attachments", json={}, headers=browser.auth)).status == 405
+            assert (await browser.delete("/api/attachments/a-0000000000000001/download", headers=browser.auth)).status == 405
 
     asyncio.run(scenario())
 
@@ -141,7 +140,7 @@ def test_attachment_list_projects_three_states_kinds_and_session_names(seeded):
 
     async def scenario():
         async with client(home, manager) as browser:
-            page = await (await browser.get("/api/attachments", headers=TOKEN)).json()
+            page = await (await browser.get("/api/attachments", headers=browser.auth)).json()
             assert page["total"] == 6 and page["page"] == 1 and page["page_size"] == 20
             items = {item["id"]: item for item in page["items"]}
             assert list(page["items"][0].keys()) and set(page["items"][0]) == set(ATTACHMENT_FIELDS)
@@ -163,16 +162,16 @@ def test_attachment_list_projects_three_states_kinds_and_session_names(seeded):
                            "REQUEST_SECRET", "fixture-secret", "sending", "unconfirmed"):
                 assert secret not in dumped
 
-            errors = await (await browser.get("/api/attachments?status=error", headers=TOKEN)).json()
+            errors = await (await browser.get("/api/attachments?status=error", headers=browser.auth)).json()
             assert [item["id"] for item in errors["items"]] == ["a-0000000000000002", "a-0000000000000004"]
-            assert (await (await browser.get("/api/attachments?status=sent", headers=TOKEN)).json())["total"] == 1
-            pending = await (await browser.get("/api/attachments?status=pending", headers=TOKEN)).json()
+            assert (await (await browser.get("/api/attachments?status=sent", headers=browser.auth)).json())["total"] == 1
+            pending = await (await browser.get("/api/attachments?status=pending", headers=browser.auth)).json()
             assert pending["total"] == 3
-            groups = await (await browser.get("/api/attachments?chat_type=group&channel=wecom", headers=TOKEN)).json()
+            groups = await (await browser.get("/api/attachments?chat_type=group&channel=wecom", headers=browser.auth)).json()
             assert [item["id"] for item in groups["items"]] == ["a-0000000000000002", "a-0000000000000004",
                                                                 "a-0000000000000006"]
-            assert (await (await browser.get("/api/attachments?account_id=wecom-b", headers=TOKEN)).json())["total"] == 0
-            second = await (await browser.get("/api/attachments?page=2&page_size=5", headers=TOKEN)).json()
+            assert (await (await browser.get("/api/attachments?account_id=wecom-b", headers=browser.auth)).json())["total"] == 0
+            second = await (await browser.get("/api/attachments?page=2&page_size=5", headers=browser.auth)).json()
             assert second["total"] == 6 and [item["id"] for item in second["items"]] == ["a-0000000000000006"]
 
     asyncio.run(scenario())
@@ -185,27 +184,27 @@ def test_attachment_preview_returns_source_as_text_and_checks_media_content(seed
     async def scenario():
         async with client(home, manager) as browser:
             for attachment_id, source in (("a-0000000000000003", HTML), ("a-0000000000000004", SVG), ("a-0000000000000002", MARKDOWN)):
-                response = await browser.get(base + attachment_id + "/preview", headers=TOKEN)
+                response = await browser.get(base + attachment_id + "/preview", headers=browser.auth)
                 assert response.status == 200
                 assert response.headers["Content-Type"].startswith("text/plain")
                 assert response.headers["X-Content-Type-Options"] == "nosniff"
                 assert response.headers["Content-Security-Policy"] == "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'"
                 assert await response.read() == source
 
-            image = await browser.get(base + "a-0000000000000001/preview", headers=TOKEN)
+            image = await browser.get(base + "a-0000000000000001/preview", headers=browser.auth)
             assert image.status == 200 and image.headers["Content-Type"] == "image/png"
             assert image.headers["Content-Disposition"] == "inline"
             assert image.headers["Cache-Control"] == "no-store" and image.headers["Referrer-Policy"] == "no-referrer"
             assert await image.read() == PNG
-            video = await browser.get(base + "a-0000000000000005/preview", headers=TOKEN)
+            video = await browser.get(base + "a-0000000000000005/preview", headers=browser.auth)
             assert video.headers["Content-Type"] == "video/mp4" and (await video.read())[:4] == b"\x00\x00\x00\x18"
             # 登记为图片、内容却是 HTML：只按 octet-stream 返回，绝不作为图片或 HTML 解析。
             stage(home, "a-0000000000000001", HTML)
             update(home, "UPDATE attachments SET size=? WHERE id='a-0000000000000001'", (len(HTML),))
-            disguised = await browser.get(base + "a-0000000000000001/preview", headers=TOKEN)
+            disguised = await browser.get(base + "a-0000000000000001/preview", headers=browser.auth)
             assert disguised.status == 200 and disguised.headers["Content-Type"] == "application/octet-stream"
 
-            unsupported = await browser.get(base + "a-0000000000000006/preview", headers=TOKEN)
+            unsupported = await browser.get(base + "a-0000000000000006/preview", headers=browser.auth)
             assert unsupported.status == 415
             assert (await unsupported.json())["error"] == "这种类型的附件不支持在线预览，请下载查看。"
 
@@ -221,7 +220,7 @@ def test_attachment_download_streams_octet_stream_with_original_name(seeded):
 
     async def scenario():
         async with client(home, manager) as browser:
-            response = await browser.get(route, headers=TOKEN)
+            response = await browser.get(route, headers=browser.auth)
             assert response.status == 200 and await response.read() == large
             assert response.headers["Content-Type"] == "application/octet-stream"
             assert response.headers["Content-Disposition"] == "attachment; filename=\"clip.mp4\"; filename*=UTF-8''clip.mp4"
@@ -232,7 +231,7 @@ def test_attachment_download_streams_octet_stream_with_original_name(seeded):
 
             update(home, "UPDATE attachments SET name=? WHERE id='a-0000000000000005'",
                    ("dir/季度 报告（终版）\r\nX-Injected: 1.txt",))
-            renamed = await browser.get(route, headers=TOKEN)
+            renamed = await browser.get(route, headers=browser.auth)
             disposition = renamed.headers["Content-Disposition"]
             assert "\r" not in disposition and "\n" not in disposition
             # ASCII 回退名去掉了目录、控制字符和非 ASCII 字符；UTF-8 文件名保留原名（去掉控制字符与路径）。
@@ -257,11 +256,11 @@ def test_attachment_get_and_head_agree_on_headers_and_bytes(seeded):
                 ("a-0000000000000003", "preview", "text/plain; charset=utf-8", HTML),
             ):
                 route = base + attachment_id + "/" + kind
-                first = await browser.get(route, headers=TOKEN)
-                second = await browser.get(route, headers=TOKEN)
+                first = await browser.get(route, headers=browser.auth)
+                second = await browser.get(route, headers=browser.auth)
                 assert first.status == second.status == 200
                 assert await first.read() == await second.read() == body
-                head = await browser.head(route, headers=TOKEN)
+                head = await browser.head(route, headers=browser.auth)
                 assert head.status == 200 and await head.read() == b""
                 for name in (*security, "Content-Type", "Content-Length"):
                     assert head.headers[name] == first.headers[name], name
@@ -285,12 +284,12 @@ def test_attachment_file_endpoints_report_cleaned_or_mismatched_copies(seeded):
         async with client(home, manager) as browser:
             staged.staged_path(home, "a-0000000000000002").unlink()
             for kind in ("preview", "download"):
-                response = await browser.get(base + "a-0000000000000002/" + kind, headers=TOKEN)
+                response = await browser.get(base + "a-0000000000000002/" + kind, headers=browser.auth)
                 assert response.status == 410
                 assert (await response.json()) == {"error": "附件不可用：受控副本已被清理。"}
 
             stage(home, "a-0000000000000003", HTML + b"extra")
-            response = await browser.get(base + "a-0000000000000003/download", headers=TOKEN)
+            response = await browser.get(base + "a-0000000000000003/download", headers=browser.auth)
             assert response.status == 410
             assert (await response.json())["error"] == "附件不可用：受控副本大小与登记不一致。"
 
@@ -299,16 +298,16 @@ def test_attachment_file_endpoints_report_cleaned_or_mismatched_copies(seeded):
             target = staged.staged_path(home, "a-0000000000000001")
             target.unlink()
             target.symlink_to(outside)
-            response = await browser.get(base + "a-0000000000000001/preview", headers=TOKEN)
+            response = await browser.get(base + "a-0000000000000001/preview", headers=browser.auth)
             assert response.status == 410
             assert "符号链接" in (await response.json())["error"]
 
             # 登记行被清理后：明确的 404，而不是 500。
             update(home, "DELETE FROM attachments WHERE id='a-0000000000000006'")
             for kind in ("preview", "download"):
-                response = await browser.get(base + "a-0000000000000006/" + kind, headers=TOKEN)
+                response = await browser.get(base + "a-0000000000000006/" + kind, headers=browser.auth)
                 assert response.status == 404 and (await response.json())["error"] == "未找到这条记录。"
-            assert (await (await browser.get("/api/attachments", headers=TOKEN)).json())["total"] == 5
+            assert (await (await browser.get("/api/attachments", headers=browser.auth)).json())["total"] == 5
 
     asyncio.run(scenario())
 
@@ -333,8 +332,8 @@ def test_admin_page_serves_attachments_route_and_allows_blob_media_only(tmp_path
 
     async def scenario():
         async with client(tmp_path, manager) as browser:
-            page = await browser.get("/attachments", headers=TOKEN)
-            assert page.status == (await browser.get("/", headers=TOKEN)).status
+            page = await browser.get("/attachments", headers=browser.auth)
+            assert page.status == (await browser.get("/", headers=browser.auth)).status
             csp = page.headers["Content-Security-Policy"]
             assert "default-src 'self'" in csp
             assert "img-src 'self' blob:; media-src 'self' blob:;" in csp

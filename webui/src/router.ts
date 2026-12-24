@@ -22,7 +22,11 @@ export type RouteName =
   | 'intent-review'
   | 'resources'
   | 'roles'
+  | 'login'
   | 'not-found';
+
+/** The one page shown without a session (auth.ts); the server publishes it like the other pages. */
+export const LOGIN_PATH = '/login';
 
 export interface Route {
   name: RouteName;
@@ -47,6 +51,7 @@ const ROUTES: Record<string, RouteName> = {
   '/intent-review': 'intent-review',
   '/resources': 'resources',
   '/roles': 'roles',
+  '/login': 'login',
 };
 
 const TITLES: Record<RouteName, string> = {
@@ -66,6 +71,7 @@ const TITLES: Record<RouteName, string> = {
   'intent-review': '意图审核器',
   resources: '资源',
   roles: '角色',
+  login: '登录',
   'not-found': '页面不存在',
 };
 
@@ -110,6 +116,31 @@ export function resolveRoute(pathname: string): Route {
   const path = normalizePath(pathname);
   const name = ROUTES[path] ?? 'not-found';
   return { name, path, title: TITLES[name] };
+}
+
+export function isLoginPage(pathname: string = window.location.pathname): boolean {
+  return resolveRoute(pathname).name === 'login';
+}
+
+/**
+ * The `next` of the login page: where to go after signing in. Only a page of this application (with
+ * its query) is accepted; another origin, an unknown path or the login page itself gives null, so a
+ * crafted link can never send the visitor away.
+ */
+export function loginReturnPath(value: string | null | undefined): string | null {
+  if (!value || value.length > 2000 || !value.startsWith('/') || value.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(value)) {
+    return null;
+  }
+  const { pathname, search } = splitLocation(value);
+  const path = normalizePath(pathname);
+  if (path === LOGIN_PATH || !Object.hasOwn(ROUTES, path)) return null;
+  return search ? `${path}?${search}` : path;
+}
+
+/** Address of the login page, carrying `returnTo` along when it is a page worth coming back to. */
+export function loginLocation(returnTo?: string | null): string {
+  const target = loginReturnPath(returnTo);
+  return target ? `${LOGIN_PATH}?next=${encodeURIComponent(target)}` : LOGIN_PATH;
 }
 
 const listeners = new Set<() => void>();

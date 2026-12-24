@@ -16,6 +16,8 @@ def human_guide(native_actions=()) -> dict:
 
 启动项（`config/settings.yaml`）只有 `data_root`、`admin`、`opencode`、`parallel_tasks`、`encryption_key`。
 其余配置都保存在状态库的关系表里，通过管理台维护。
+管理台使用 `admin.username` 和 `admin.password` 登录，两项都必须填写；`admin.port` 默认是 `8765`。
+每次登录有效 24 小时；退出会撤销当前会话。
 
 ## 配置顺序
 
@@ -60,7 +62,8 @@ def ai_guide(native_actions=()) -> dict:
 
 ## 通用约定
 
-- 认证与管理台一致（HTTP Basic 或 Bearer 令牌）。浏览器写请求须与回环地址或配置的 HTTPS 反代地址同源，带正文的写请求使用 `application/json`。
+- 所有配置接口使用 `Authorization: Bearer <access_token>`。令牌缺失、过期或已撤销时返回 401。
+  浏览器写请求须与回环地址或配置的 HTTPS 反代地址同源，带正文的写请求使用 `application/json`。
 - 所有配置项的 `code` 稳定且创建后不可修改，格式为小写字母开头的 `[a-z0-9_-]`，最长 48 个字符。
 - 请求与响应的字段名用 camelCase。响应里的 `hasApiKey`、`hasSecret` 只表示是否已保存，永不返回密钥本身。
 - 更新（PUT）时省略的字段保持不变；可为 null 的字段传 null 表示清空；`apiKey`、`secret` 传 null 表示清除。
@@ -106,15 +109,14 @@ def ai_guide(native_actions=()) -> dict:
 不要向操作者索要密码、令牌或加密密钥。操作者只需告知本次要写入的配置清单，以及第 1 步的应用目录（不是默认位置时）。
 
 1. 定位应用目录：取环境变量 `WNAB_HOME`，没有则用 `~/.wnab`。操作者用 `--home` 或自定义目录启动过时，只问应用目录的路径。
-2. 读取 `<应用目录>/run/admin.json`，取 `port`，并判断认证方式：
-   - 含 `token` 字段（令牌模式）：请求头为 `Authorization: Bearer <token>`。
-   - `auth` 为 `basic`（Basic 模式）：只从 `<应用目录>/config/settings.yaml` 读取 `admin.username` 与 `admin.password`，
-     请求头为 `Authorization: Basic <base64(username:password)>`。同一文件里的 `encryption_key` 与本流程无关，不读也不用。
-3. 接口地址是 `http://127.0.0.1:<port>/api/...`：本机自动化直连回环地址，不经代理，`Host` 保持 `127.0.0.1:<port>`。
-4. 读接口直接 GET；写接口（POST、PUT、DELETE）的正文用 `application/json`，不从第三方页面发起。
-5. 凭据只留在进程内存里拼请求头：写一段读取文件后直接发起请求的脚本，不把值打印到对话、写进日志、放进命令行参数、
-   存成文件或回传给操作者。接口响应里不会出现任何密钥，也不要在回复里复述请求头。
-6. `run/admin.json` 不存在说明本机管理服务没有运行：请操作者先启动（`start.py`），不要改为索要凭据。
+2. 读取 `<应用目录>/run/admin.json` 发现 `port`，与 `GET http://127.0.0.1:<port>/healthz` 响应比对 `instance`。
+   缺少运行文件或实例不匹配时，请操作者先启动管理服务（`start.py`）。
+3. 使用 `wnab --home <应用目录> --get-token` 签发令牌。ZIP 安装从程序目录运行
+   `.venv/bin/python -m bridge.main --home <应用目录> --get-token`（Windows：`.venv/Scripts/python.exe`）。
+   由请求脚本捕获 CLI 的标准输出，令牌只保存在该脚本的进程内存中；无需读取 `admin.username`、`admin.password` 或 `encryption_key`。
+4. 用令牌拼 `Authorization: Bearer <access_token>` 发给 `http://127.0.0.1:<port>/api/...`，直连回环地址，禁用代理与重定向。
+   读接口直接 GET；写接口（POST、PUT、DELETE）的正文用 `application/json`。不打印令牌、不写入日志或文件、不放进命令行参数。
+5. 操作结束后调用 `POST /api/auth/logout`，正文为 `{{}}`，撤销本次使用的令牌。令牌签发后 24 小时到期。
 
 ## 配置顺序建议
 

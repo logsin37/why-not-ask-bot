@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -10,14 +11,15 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-from aiohttp import encode_basic_auth
 from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
 
 from bridge import admin
+from bridge import admin_records
 from bridge import config_models as inputs
-from bridge.config import AdminConfig
+from bridge.settings import Settings
 from bridge.main import state_directory, state_lock
+from bridge.repository import Repository
 from bridge.store import Store
 from start import manager_url
 import support
@@ -31,8 +33,8 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
         support.seed(repository, code="wecom-disabled", bot_id="another-bot", enabled=False)
         support.review(repository, api_key="test-classifier-key")
         before = manager.path.read_bytes()
-        headers = {"Authorization": "Bearer isolated-token"}
-        async with TestClient(TestServer(admin.application(manager, "isolated-token", manager.settings))) as browser:
+        async with support.client(manager) as browser:
+            headers = browser.auth
             paths = ("status", "dashboard", "bots", "reviews", "sessions", "system-settings", "record-filters",
                      "scheduled-tasks", "models", "prompts", "intent-reviewers", "accounts", "resources", "roles",
                      "config-guide/human", "config-guide/ai")
@@ -67,78 +69,61 @@ def test_web_token_auth_read_only_config_and_pagination(tmp_path):
 
     asyncio.run(scenario())
 
-def test_web_basic_auth_protects_page_and_api(tmp_path):
+def test_web_pages_and_login_shell_are_public_while_api_needs_bearer(tmp_path):
     password = "fixture-password:with-colon"
-    auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
     manager = support.manager_for(tmp_path, admin={
         "port": 8765, "username": "bridge-user", "password": password, "public_origin": "https://bridge.example.test:8443"})
 
     async def scenario():
-        app = admin.application(manager, "unused-token", manager.settings)
-        async with TestClient(TestServer(app)) as browser:
-            for path in ("/", "/assets/anything.js", "/api/status", "/api/system-settings", "/unknown"):
-                challenge = await browser.get(path)
-                assert challenge.status == 401
-                assert challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
-                assert challenge.headers["Cache-Control"] == "no-store"
-            for header in ("Bearer unused-token", "Basic !!!", encode_basic_auth("wrong", password)):
-                assert (await browser.get("/", headers={"Authorization": header})).status == 401
-            page = await browser.get("/", headers=auth_header)
-            assert page.status == 200
-            assert 'name="bridge-auth" content="basic"' in await page.text()
-            assert (await browser.get("/api/system-settings", headers={
-                "Authorization": encode_basic_auth("bridge-user", "wrong-password")
-            })).status == 401
+        async with support.client(manager) as browser:
+            auth_header = browser.auth
+            for path in ("/", "/login", "/bots", "/reviews", "/sessions", "/system-settings", "/scheduled-tasks"):
+                page = await browser.get(path)
+                assert page.status == 200, path
+                text = await page.text()
+                assert "何不问智械" in text
+                csp = page.headers["Content-Security-Policy"]
+                nonce = text.split('name="bridge-csp-nonce" content="')[1].split('"')[0]
+                assert f"'nonce-{nonce}'" in csp and "__BRIDGE_CSP_NONCE__" not in text
+                assert "script-src 'unsafe-inline'" not in csp
+            # 旧版顶级 /settings 已并入系统管理，不再提供，也不会落到别的页面；/reviewers 页面路由随旧只读接口一并移除。
+            assert (await browser.get("/settings")).status == 404
+            assert (await browser.get("/reviewers")).status == 404
+            page = await browser.get("/login")
+            for url in re.findall(r'(?:src|href)="(/assets/[^"]+)"', await page.text()):
+                asset = await browser.get(url)
+                assert asset.status == 200, url
+                assert await asset.read()
+            assert (await browser.get("/assets/../admin.py")).status == 404
+            # 所有 API 默认要 Bearer；页面与资源不需要令牌，登录页也不需要。
+            assert (await browser.get("/api/status")).status == 401
+            assert (await browser.get("/api/status", headers={"Authorization": "Bearer wrong-token"})).status == 401
+            assert (await browser.get("/api/status", headers=auth_header)).status == 200
             settings = await browser.get("/api/system-settings", headers=auth_header)
             assert settings.status == 200
             assert password not in await settings.text()
             assert "password" not in (await settings.json())["config"]["admin"]
-            csp = page.headers["Content-Security-Policy"]
-            nonce = (await page.text()).split('name="bridge-csp-nonce" content="')[1].split('"')[0]
-            assert f"'nonce-{nonce}'" in csp and "__BRIDGE_CSP_NONCE__" not in await page.text()
-            assert "script-src 'unsafe-inline'" not in csp
-
+            # Host 校验：只接受当前回环端口或配置的公网源；X-Forwarded-Host 不能伪造。
             proxy_headers = {"Host": "bridge.example.test:8443", "Origin": "https://bridge.example.test:8443"}
-            assert (await browser.get("/", headers={"Host": proxy_headers["Host"]})).status == 401
-            assert (await browser.get("/", headers={"Host": "other.example.test", **auth_header})).status == 403
-            assert (await browser.get("/api/status", headers={**proxy_headers, **auth_header})).status == 200
+            assert (await browser.get("/api/status", headers={"Host": "other.example.test", **auth_header})).status == 403
             assert (await browser.get("/api/status", headers={
                 **auth_header, "Host": "other.example.test", "X-Forwarded-Host": proxy_headers["Host"],
             })).status == 403
-            for route in ("/bots", "/reviews", "/sessions", "/system-settings", "/scheduled-tasks"):
-                assert (await browser.get(route, headers=auth_header)).status == 200
-            # 旧版顶级 /settings 已并入系统管理，不再提供，也不会落到别的页面；/reviewers 页面路由随旧只读接口一并移除。
-            assert (await browser.get("/settings", headers=auth_header)).status == 404
-            assert (await browser.get("/reviewers", headers=auth_header)).status == 404
-            for url in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', await page.text()):
-                assert (await browser.get(url)).status == 401
-                asset = await browser.get(url, headers=auth_header)
-                assert asset.status == 200
-                assert (await asset.read())
-            assert (await browser.get("/assets/../admin.py", headers=auth_header)).status == 404
-
-            run = tmp_path / "run"
-            run.mkdir()
-            admin.atomic_write(run / "admin.json", lambda handle: json.dump({"port": browser.server.port, "auth": "basic"}, handle))
-            assert await asyncio.to_thread(manager_url, tmp_path) == f"http://127.0.0.1:{browser.server.port}/"
+            assert (await browser.get("/api/status", headers={**auth_header, **{
+                "Host": proxy_headers["Host"]}})).status == 200
+            assert (await browser.get("/login", headers={"Host": "other.example.test"})).status == 403
 
     asyncio.run(scenario())
 
 
-def test_logo_route_serves_published_sizes_behind_basic_auth(tmp_path):
-    password = "fixture-password"
-    auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
-    manager = support.manager_for(tmp_path, admin={
-        "port": 8765, "username": "bridge-user", "password": password, "public_origin": "https://bridge.example.test:8443"})
+def test_logo_route_serves_published_sizes(tmp_path):
+    manager = support.manager_for(tmp_path)
 
     async def scenario():
-        app = admin.application(manager, "unused-token", manager.settings)
-        async with TestClient(TestServer(app)) as browser:
-            challenge = await browser.get("/logo-32.png")
-            assert challenge.status == 401 and challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
+        async with support.client(manager) as browser:
             served = set()
             for size in admin.LOGO_SIZES:
-                response = await browser.get(f"/logo-{size}.png", headers=auth_header)
+                response = await browser.get(f"/logo-{size}.png")
                 assert response.status == 200 and response.content_type == "image/png"
                 body = await response.read()
                 assert body[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", body[16:24]) == (size, size)
@@ -147,20 +132,36 @@ def test_logo_route_serves_published_sizes_behind_basic_auth(tmp_path):
             assert len(served) == len(admin.LOGO_SIZES)  # Every size branch serves its own image.
             for name in ("logo-0.png", "logo-1.png", "logo-100.png", "logo-1024.png", "logo-032.png",
                          "logo-32x.png", "logo-abc.png", "logo-32.PNG"):
-                assert (await browser.get("/" + name, headers=auth_header)).status == 404
+                assert (await browser.get("/" + name)).status == 404
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("values", [{"password": ""}, {"password": "  "}, {"password": "secret\n"},
-                                    {"username": "admin:user"}, {"username": " "}, {"port": 65536},
-                                    {"port": 8765, "public_origin": "https://bridge.example.test"},
-                                    {"password": "fixture", "public_origin": "https://bridge.example.test"},
-                                    {"port": 8765, "password": "fixture", "public_origin": "http://bridge.example.test"},
-                                    {"port": 8765, "password": "fixture", "public_origin": "https://bridge.example.test/path"}])
-def test_invalid_admin_config(values):
-    with pytest.raises(ValidationError):
-        AdminConfig.model_validate(values)
+@pytest.mark.parametrize("values", [
+    {}, {"username": None, "password": "secret"}, {"username": "admin", "password": None},
+    {"username": "", "password": "secret"}, {"username": "admin", "password": ""},
+    {"username": "admin", "password": "  "}, {"username": "admin", "password": "secret\n"},
+    {"username": "admin:user", "password": "secret"}, {"username": " ", "password": "secret"},
+    {"username": "admin", "password": "secret", "port": 0},
+    {"username": "admin", "password": "secret", "port": 65536},
+    {"username": "admin", "password": "secret", "public_origin": "http://bridge.example.test"},
+    {"username": "admin", "password": "secret", "public_origin": "https://bridge.example.test/path"},
+])
+def test_invalid_settings_admin_config(tmp_path, values):
+    with pytest.raises(ValueError):
+        Settings.model_validate({"encryption_key": support.TEST_KEY, "admin": values},
+                                context={"home": tmp_path.resolve()})
+
+
+def test_settings_admin_port_defaults_to_8765_and_legacy_config_may_stay_empty(tmp_path):
+    settings = Settings.model_validate(
+        {"encryption_key": support.TEST_KEY, "admin": {"username": "admin", "password": "secret"}},
+        context={"home": tmp_path.resolve()})
+    assert settings.admin.port == 8765
+    # 旧版 Config 只为启动迁移/兼容保留，admin 仍可为空。
+    from bridge.config import Config
+    legacy = Config.model_validate({"accounts": []}, context={"home": tmp_path.resolve()})
+    assert legacy.admin.password is None
 
 
 def test_state_lock_excludes_second_instance(tmp_path):
@@ -172,21 +173,25 @@ def test_state_lock_excludes_second_instance(tmp_path):
         pass
 
 
-def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path):
+def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path, monkeypatch):
+    home = tmp_path.resolve()
+    manager = support.manager_for(home)
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("corrupted-state-fixture")
+
     async def scenario():
-        home = tmp_path.resolve()
-        manager = admin.Manager(home)
-        manager.settings = support.settings_for(home)
-        state = home / "state"
-        state.mkdir(mode=0o700)
-        path = state / "bridge.sqlite"
-        path.write_bytes(b"corrupted-state-fixture")
-        async with TestClient(TestServer(admin.application(manager, "fixture-token", manager.settings))) as browser:
+        # 登录本身依赖同一状态库：先正常登录，再让业务读取命中损坏的状态库，才能验证只读接口的报错映射。
+        async with support.client(manager) as browser:
+            monkeypatch.setattr(admin_records.Records, "_read", broken)
+            monkeypatch.setattr(Repository, "accounts", broken)
+            monkeypatch.setattr(Repository, "models", broken)
             for route in ("dashboard", "reviews", "inbound", "sessions", "scheduled-tasks", "models", "accounts"):
-                result = await browser.get("/api/" + route, headers={"Authorization": "Bearer fixture-token"})
-                assert result.status == 500
-                assert "DatabaseError" in (await result.json())["error"]
-            assert path.read_bytes() == b"corrupted-state-fixture"
+                result = await browser.get("/api/" + route, headers=browser.auth)
+                assert result.status == 500, route
+                text = await result.text()
+                assert "DatabaseError" in text
+                assert "corrupted-state-fixture" not in text
 
     asyncio.run(scenario())
 
@@ -222,8 +227,8 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
         """, (now,))
 
     async def scenario():
-        headers = {"Authorization": "Bearer fixture-token"}
         async with support.client(manager) as browser:
+            headers = browser.auth
             options = await (await browser.get("/api/record-filters", headers=headers)).json()
             assert options == {"accounts": [{"id": "wecom-a", "channel": "wecom"}], "reviewers": []}
 
@@ -295,10 +300,9 @@ def test_inbound_api_task_command_filter_keeps_chat_type(tmp_path):
             store.db.execute("INSERT INTO inbound_steps VALUES (?,?,?,NULL)", (seq, "command_parse", "success"))
             store.db.execute("INSERT INTO inbound_steps VALUES (?,?,?,NULL)", (seq, "command_execute", "success"))
 
-    headers = {"Authorization": "Bearer fixture-token"}
-
     async def scenario():
         async with support.client(manager) as browser:
+            headers = browser.auth
             commands = await (await browser.get("/api/inbound?type=task_command", headers=headers)).json()
             assert [item["seq"] for item in commands["items"]] == [2, 1]
             group = await (await browser.get(
@@ -363,17 +367,17 @@ def test_data_root_defaults_to_home_and_can_be_set_independently(tmp_path):
 
 def test_config_pages_open_the_app_on_hard_refresh(tmp_path):
     manager = support.manager_for(tmp_path)
-    headers = {"Authorization": "Bearer fixture-token"}
 
     async def scenario():
         async with support.client(manager) as browser:
-            # 配置页直接刷新地址栏：后端按页面路由返回应用，而不是 404。
-            for route in ("/models", "/prompts", "/intent-review", "/resources", "/roles", "/configuration-guide"):
-                response = await browser.get(route, headers=headers)
+            # 配置页直接刷新地址栏：后端按页面路由返回应用，而不是 404；页面壳不要求 Bearer。
+            for route in ("/login", "/models", "/prompts", "/intent-review", "/resources", "/roles",
+                          "/configuration-guide"):
+                response = await browser.get(route)
                 assert response.status == 200, route
                 assert "何不问智械" in await response.text()
-            assert (await browser.get("/accounts", headers=headers)).status == 404  # 没有这个页面路由
-            assert (await browser.get("/unknown", headers=headers)).status == 404
+            assert (await browser.get("/accounts")).status == 404  # 没有这个页面路由
+            assert (await browser.get("/unknown")).status == 404
 
     asyncio.run(scenario())
 
@@ -392,7 +396,8 @@ def test_manager_initialize_opens_the_config_repository_at_startup(tmp_path, cap
     broken_home = tmp_path / "broken"
     broken = admin.Manager(broken_home)
     broken_home.chmod(0o700)
-    broken.path.write_text(json.dumps({"encryption_key": support.TEST_KEY}), encoding="utf-8")
+    broken.path.write_text(json.dumps({"encryption_key": support.TEST_KEY, "admin": {
+        "username": support.ADMIN_USERNAME, "password": support.ADMIN_PASSWORD}}), encoding="utf-8")
     (broken_home / "state").mkdir(mode=0o700)
     (broken_home / "state" / "bridge.sqlite").write_bytes(b"corrupted-state-fixture")
     with caplog.at_level(logging.ERROR):
@@ -454,10 +459,15 @@ def test_preflight_validates_saved_config_without_touching_the_worker(tmp_path, 
 
 
 def test_source_zip_contains_web_assets_and_no_runtime_files(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "build_zip.py"
+    import tomllib
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    prefix = f"{project['name']}-v{project['version']}/"
+    script = root / "build_zip.py"
     result = subprocess.run([sys.executable, str(script), "--output-dir", str(tmp_path)],
                             check=True, text=True, capture_output=True)
     with ZipFile(result.stdout.strip()) as archive:
+        assert all(name.startswith(prefix) for name in archive.namelist())
         files = {name.split("/", 1)[1] for name in archive.namelist()}
         assert {"start.py", "requirements.lock", "bridge/web/dist/index.html", "webui/package-lock.json",
                 "README.md", "AGENTS.md", "AI_INSTALL.md", "LICENSE", "deploy/wnab.service",
@@ -468,6 +478,17 @@ def test_source_zip_contains_web_assets_and_no_runtime_files(tmp_path):
         html = next(name for name in archive.namelist() if name.endswith("bridge/web/dist/index.html"))
         for path in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', archive.read(html).decode()):
             assert "bridge/web/dist" + path in files
+        # 登录背景：构建产物与 webui/src 源文件都必须随发布包走，且构建出的 webp 被页面代码引用。
+        dist_webp = {path.relative_to(root).as_posix()
+                     for path in (root / "bridge" / "web" / "dist").rglob("*.webp") if path.is_file()}
+        src_webp = {path.relative_to(root).as_posix()
+                    for path in (root / "webui" / "src").rglob("*.webp") if path.is_file()}
+        assert dist_webp and src_webp
+        assert dist_webp | src_webp <= files
+        built_text = "\n".join(archive.read(prefix + name).decode("utf-8", "ignore")
+                                for name in files if name.startswith("bridge/web/dist/assets/")
+                                and name.endswith((".js", ".css")))
+        assert all(Path(name).name in built_text for name in dist_webp)
         assert "config/accounts.yaml" not in files
         assert not any(name.startswith((".git/", ".venv/")) or ".sqlite" in name or "node_modules/" in name for name in files)
         assert archive.testzip() is None

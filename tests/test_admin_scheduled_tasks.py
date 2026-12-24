@@ -15,7 +15,6 @@ from bridge.main import state_directory
 from bridge.store import SCHEDULED_DETAIL_MAX_BYTES, SCHEDULED_INTERRUPTED, SCHEDULED_TEXT_MAX, Store, scheduled_detail
 import support
 
-TOKEN = {"Authorization": "Bearer fixture-token"}
 BASE = 1_800_000_000.0
 CLEANUP = {"scanned": 3, "cleaned": 2, "replaced": 1, "unchecked": 0, "delete_failed": 1,
            "deferred": [{"id": "a-0123456789abcdef", "reason": "delete_failed", "error": "PermissionError"}]}
@@ -131,37 +130,37 @@ def test_scheduled_task_api_and_system_pages(tmp_path):
         async with support.client(manager) as browser:
             for route in ("/api/scheduled-tasks", f"/api/scheduled-tasks/{ids[0]}"):
                 assert (await browser.get(route)).status == 401
-                assert (await browser.get(route, headers={**TOKEN, "Host": "example.test"})).status == 403
-            first = await (await browser.get("/api/scheduled-tasks?page_size=2", headers=TOKEN)).json()
+                assert (await browser.get(route, headers={**browser.auth, "Host": "example.test"})).status == 403
+            first = await (await browser.get("/api/scheduled-tasks?page_size=2", headers=browser.auth)).json()
             assert [item["task_id"] for item in first["items"]] == ["st-ffffffffffffffff", f"st-{2:016x}"]
-            page = await (await browser.get("/api/scheduled-tasks?page=2&page_size=2", headers=TOKEN)).json()
+            page = await (await browser.get("/api/scheduled-tasks?page=2&page_size=2", headers=browser.auth)).json()
             assert (page["total"], page["page"], page["page_size"]) == (4, 2, 2)
             assert [item["task_id"] for item in page["items"]] == [f"st-{1:016x}", f"st-{0:016x}"]
             assert set(page["items"][0]) == set(SCHEDULED_TASK_FIELDS)
-            detail = await (await browser.get(f"/api/scheduled-tasks/{ids[2]}", headers=TOKEN)).json()
+            detail = await (await browser.get(f"/api/scheduled-tasks/{ids[2]}", headers=browser.auth)).json()
             assert detail["status"] == "completed" and detail["detail"] == CLEANUP
             assert (await browser.get(f"/api/scheduled-tasks/{ids[2]}", headers={"Authorization": "Bearer bad"})).status == 401
             for route in ("/api/scheduled-tasks/999", "/api/scheduled-tasks/0", "/api/scheduled-tasks/abc",
                           "/api/scheduled-tasks/9223372036854775808", "/api/scheduled-tasks/99999999999999999999"):
-                assert (await browser.get(route, headers=TOKEN)).status == 404
-            assert (await browser.get("/api/scheduled-tasks?page=0", headers=TOKEN)).status == 400
-            assert (await browser.get("/api/scheduled-tasks?page_size=101", headers=TOKEN)).status == 400
+                assert (await browser.get(route, headers=browser.auth)).status == 404
+            assert (await browser.get("/api/scheduled-tasks?page=0", headers=browser.auth)).status == 400
+            assert (await browser.get("/api/scheduled-tasks?page_size=101", headers=browser.auth)).status == 400
             for route in ("/api/scheduled-tasks", f"/api/scheduled-tasks/{ids[0]}"):
-                assert (await browser.post(route, json={}, headers=TOKEN)).status == 405  # 只读：只有 GET
+                assert (await browser.post(route, json={}, headers=browser.auth)).status == 405  # 只读：只有 GET
             for route in ("/system-settings", "/scheduled-tasks"):
-                served = await browser.get(route, headers=TOKEN)
+                served = await browser.get(route, headers=browser.auth)
                 assert served.status == 200 and "何不问智械" in await served.text()
-            assert (await browser.get("/settings", headers=TOKEN)).status == 404
+            assert (await browser.get("/settings", headers=browser.auth)).status == 404
 
             # v0.5.0 及更早的状态库没有这张表：列表为空、详情未找到，管理台照常可用。
             with closing(sqlite3.connect(db_path)) as legacy, legacy:
                 legacy.execute("DROP TABLE scheduled_tasks")
-            assert await (await browser.get("/api/scheduled-tasks", headers=TOKEN)).json() == {
+            assert await (await browser.get("/api/scheduled-tasks", headers=browser.auth)).json() == {
                 "items": [], "total": 0, "page": 1, "page_size": 20}
-            assert (await browser.get(f"/api/scheduled-tasks/{ids[0]}", headers=TOKEN)).status == 404
+            assert (await browser.get(f"/api/scheduled-tasks/{ids[0]}", headers=browser.auth)).status == 404
             # 桥接下次启动（新建 Store）自动补表。
             with closing(Store(db_path)):
                 pass
-            assert (await (await browser.get("/api/scheduled-tasks", headers=TOKEN)).json())["total"] == 0
+            assert (await (await browser.get("/api/scheduled-tasks", headers=browser.auth)).json())["total"] == 0
 
     asyncio.run(scenario())

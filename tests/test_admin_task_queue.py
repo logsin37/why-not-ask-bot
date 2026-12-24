@@ -14,7 +14,6 @@ import support
 from test_admin_records import add_chat, add_task
 
 
-TOKEN = {"Authorization": "Bearer fixture-token"}
 ACCOUNT = "wecom-a"
 BASE = 1_800_000_000.0
 
@@ -114,19 +113,18 @@ def test_auth_read_only_and_missing_state(seeded, tmp_path):
                 assert (await browser.get(route, headers={
                     "Authorization": "Bearer wrong",
                 })).status == 401
-                assert (await browser.get(route, headers={**TOKEN, "Host": "example.test"})).status == 403
-                assert (await browser.get(route, headers=TOKEN)).status == 200
-                assert (await browser.post(route, json={}, headers=TOKEN)).status == 405
+                assert (await browser.get(route, headers={**browser.auth, "Host": "example.test"})).status == 403
+                assert (await browser.get(route, headers=browser.auth)).status == 200
+                assert (await browser.post(route, json={}, headers=browser.auth)).status == 405
             for bad in ("page=0", "page=1.5", "page_size=101"):
-                response = await browser.get(f"/api/task-queue?{bad}", headers=TOKEN)
+                response = await browser.get(f"/api/task-queue?{bad}", headers=browser.auth)
                 assert response.status == 400 and (await response.json())["error"]
 
         empty_home = tmp_path / "empty"
         async with client(admin.Manager(empty_home)) as browser:
-            response = await browser.get("/api/task-queue", headers=TOKEN)
+            response = await browser.get("/api/task-queue", headers=browser.auth)
             assert response.status == 200
             assert await response.json() == {"items": [], "total": 0, "page": 1, "page_size": 20}
-        assert not (empty_home / "state").exists()
 
     asyncio.run(scenario())
     assert manager.path.read_bytes() == config_before
@@ -140,7 +138,7 @@ def test_list_projects_queued_running_and_paginates(seeded):
 
     async def scenario():
         async with client(manager) as browser:
-            first = await (await browser.get("/api/task-queue", headers=TOKEN)).json()
+            first = await (await browser.get("/api/task-queue", headers=browser.auth)).json()
             assert (first["page"], first["page_size"], first["total"]) == (1, 20, 7)
             assert {item["id"] for item in first["items"]} == QUEUED_RUNNING
             assert all(item["state"] in {"queued", "running"} for item in first["items"])
@@ -167,7 +165,7 @@ def test_list_projects_queued_running_and_paginates(seeded):
             collected = []
             for page in (1, 2, 3, 4):
                 result = await (await browser.get(
-                    f"/api/task-queue?page={page}&page_size=2", headers=TOKEN
+                    f"/api/task-queue?page={page}&page_size=2", headers=browser.auth
                 )).json()
                 assert (result["total"], result["page"], result["page_size"]) == (7, page, 2)
                 assert len(result["items"]) == (2 if page < 4 else 1)
@@ -185,7 +183,7 @@ def test_detail_reports_exact_same_session_and_path_blockers(seeded):
     async def scenario():
         async with client(manager) as browser:
             async def detail(task_id):
-                response = await browser.get(f"/api/task-queue/{task_id}", headers=TOKEN)
+                response = await browser.get(f"/api/task-queue/{task_id}", headers=browser.auth)
                 assert response.status == 200
                 payload = await response.json()
                 assert_no_secrets(payload)
@@ -212,7 +210,7 @@ def test_detail_rejects_non_queued_and_unknown_tasks(seeded):
         async with client(manager) as browser:
             # 非排队状态（含 running）与不存在的任务统一 404。
             for task_id in (T_FIFO_RUN, T_PATH_RUN, T_DONE, MISSING):
-                response = await browser.get(f"/api/task-queue/{task_id}", headers=TOKEN)
+                response = await browser.get(f"/api/task-queue/{task_id}", headers=browser.auth)
                 assert response.status == 404, task_id
 
     asyncio.run(scenario())

@@ -16,9 +16,9 @@
 
 准备 Python 3.11 或更新版本、已配置模型的 OpenCode V2，以及支持长连接的企业微信智能机器人。模型集成、提示词与意图审核都在管理台配置。
 
-1. 解压 `why-not-ask-bot-v1.0.0.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
-2. 创建仅自己能访问的 `~/.wnab/config/`（Linux / macOS：`install -d -m 700 ~/.wnab ~/.wnab/config`）。将 [`config/settings.example.yaml`](config/settings.example.yaml) 复制为 `~/.wnab/config/settings.yaml`，填启动项：`data_root`、`admin`、`opencode`、`parallel_tasks`，并生成 `encryption_key`（Base64 编码的 32 字节随机数，用于加密 Bot Secret 与模型 API key）。
-3. 从解压后的目录运行 `python3 start.py`（Windows 可用 `py -3 start.py`）。管理台默认通过回环地址访问；`python3 start.py --no-browser` 可输出本机地址。无固定密码时链接包含访问令牌，只供自己使用。关掉网页不会停服务。
+1. 解压 `why-not-ask-bot-v1.1.0.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
+2. 创建仅自己能访问的 `~/.wnab/config/`（Linux / macOS：`install -d -m 700 ~/.wnab ~/.wnab/config`）。将 [`config/settings.example.yaml`](config/settings.example.yaml) 复制为 `~/.wnab/config/settings.yaml`，填写 `admin.username`、`admin.password` 和其他启动项，并生成 `encryption_key`（Base64 编码的 32 字节随机数，用于加密 Bot Secret 与模型 API key）。`admin.port` 可省略，默认 `8765`。
+3. 从解压后的目录运行 `python3 start.py`（Windows 可用 `py -3 start.py`）。用配置的用户名和密码登录管理台；会话有效 24 小时。`python3 start.py --no-browser` 只输出本机地址。关掉网页不会停服务。
 4. 在管理台配置模型接入、提示词、意图审核器、资源、角色和 Bot。Bot 可选默认审核器和回复风格提示词，会话可覆盖角色和审核器。「系统管理 → 配置指引」有人类版和 AI 版。Bot Secret 和模型 API Key 保存后不再显示。
 5. 在「机器人管理」启动桥接，从授权私聊发一条消息，或在群里 `@` 机器人。确认收到任务编号和最终结果，再扩大使用范围。
 
@@ -37,7 +37,8 @@
 
 - **持久运行：** Linux 可用 [`deploy/wnab.service`](deploy/wnab.service) 创建 systemd 用户服务。服务默认程序目录为 `~/software/why-not-ask-bot`，需先运行 `python3 start.py --prepare`。用 `systemctl --user status wnab` 和 `journalctl --user -u wnab` 查看状态。
 - **权限：** 从空资源角色开始，只按需要授权。Shell、Skill 脚本、MCP 和 Code Mode 以各自进程或上游权限运行，应用授权不是操作系统沙箱。
-- **远程管理：** 如需 HTTPS 反代，设置固定管理端口、独立 Basic 密码和匹配的 `admin.public_origin`，上游保留原始 `Host`。管理台接受该地址的同源写请求；不要记录 `Authorization`。默认可直接用回环地址。
-- **升级：** 先让正在处理的任务结束，停止旧实例并保留一份数据库与配置备份。新版只读取 `settings.yaml` 中的启动项；旧 `accounts.yaml` 中的 Bot、审核器和权限须迁入 SQLite，凭据加密保存。迁移步骤见 [AI_INSTALL.md](AI_INSTALL.md)。启动后核对 Bot 连通性和原会话，不要同时连接同一个 Bot。
+- **远程管理：** HTTPS 反代应设置匹配的 `admin.public_origin`，保留原始 `Host`，并把 `Authorization` 转发给应用但不写入日志。默认本机地址为 `http://127.0.0.1:8765/`。
+- **本机 API：** 有权访问应用目录的本机用户可运行 `wnab --get-token`，ZIP 安装可在程序目录运行 `.venv/bin/python -m bridge.main --get-token`。命令通过标准输出返回令牌，用于调用同一管理服务的 Bearer API。
+- **升级：** 先让正在处理的任务结束，停止旧实例并保留一份数据库与配置备份。升级到 1.1.0 前确认已填写管理员用户名和密码，若原端口为 `0`，改为 `8765` 或其他固定端口。启动后用登录页重新登录。旧 `accounts.yaml` 的迁移步骤见 [AI_INSTALL.md](AI_INSTALL.md)。
 
 维护代码见 [AGENTS.md](AGENTS.md)，委托 AI 安装、升级和验收见 [AI_INSTALL.md](AI_INSTALL.md)。项目采用 [Apache License 2.0](LICENSE)。

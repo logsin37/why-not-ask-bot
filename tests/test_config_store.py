@@ -99,13 +99,24 @@ def test_vault_roundtrip_rejects_wrong_key_and_tampering():
 
 def test_settings_hold_only_startup_keys_and_require_a_strict_encryption_key(tmp_path):
     home = tmp_path.resolve()
-    settings = Settings.model_validate({"encryption_key": support.TEST_KEY}, context={"home": home})
+    admin = {"username": support.ADMIN_USERNAME, "password": support.ADMIN_PASSWORD}
+    settings = Settings.model_validate({"encryption_key": support.TEST_KEY, "admin": admin}, context={"home": home})
     assert set(Settings.model_fields) == {"data_root", "admin", "opencode", "parallel_tasks", "encryption_key"}
     assert settings.root == home and settings.home == home and settings.parallel_tasks == 4
+    assert settings.admin.port == 8765 and settings.admin.username == support.ADMIN_USERNAME
+    assert support.ADMIN_PASSWORD not in repr(settings.admin)  # 管理密码不进 repr
     assert "encryption_key" not in settings.model_dump(mode="json") and support.TEST_KEY not in repr(settings)
-    for data in ({}, {"encryption_key": support.TEST_KEY, "accounts": []},
-                 {"encryption_key": support.TEST_KEY, "classifier": {"model": "x"}}, {"encryption_key": "short"},
-                 {"encryption_key": support.TEST_KEY, "data_root": "/etc"}):
+    for data in ({}, {"encryption_key": support.TEST_KEY},
+                 {"encryption_key": support.TEST_KEY, "admin": None},
+                 {"encryption_key": support.TEST_KEY, "admin": {"username": "admin"}},
+                 {"encryption_key": support.TEST_KEY, "admin": {"password": "secret"}},
+                 {"encryption_key": support.TEST_KEY, "admin": {"username": None, "password": "secret"}},
+                 {"encryption_key": support.TEST_KEY, "admin": {"username": "admin", "password": None}},
+                 {"encryption_key": support.TEST_KEY, "admin": {**admin, "port": 0}},
+                 {"encryption_key": support.TEST_KEY, "admin": admin, "accounts": []},
+                 {"encryption_key": support.TEST_KEY, "admin": admin, "classifier": {"model": "x"}},
+                 {"encryption_key": "short", "admin": admin},
+                 {"encryption_key": support.TEST_KEY, "admin": admin, "data_root": "/etc"}):
         with pytest.raises(ValidationError):
             Settings.model_validate(data, context={"home": home})
     loaded = support.settings_for(tmp_path / "other", data_root=str(tmp_path / "data"), parallel_tasks=2)
@@ -115,7 +126,8 @@ def test_settings_hold_only_startup_keys_and_require_a_strict_encryption_key(tmp
     broken.mkdir(mode=0o700)
     (broken / "config").mkdir(mode=0o700)
     weak = support.TEST_KEY[:-2]
-    (broken / "config" / "settings.yaml").write_text(f"encryption_key: {weak}\nadmin:\n  username: a:b\n", encoding="utf-8")
+    (broken / "config" / "settings.yaml").write_text(
+        f"encryption_key: {weak}\nadmin:\n  username: a:b\n  password: fixture\n", encoding="utf-8")
     with pytest.raises(ValueError) as error:
         load_settings(broken / "config" / "settings.yaml", home=broken)
     # 校验错误只报字段与说明，不回显文件内容。

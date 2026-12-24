@@ -1079,15 +1079,14 @@ def test_admin_im_users_endpoint_auth_pagination_filters_and_read_only(tmp_path)
     finally:
         store.close()
 
-    token = {"Authorization": "Bearer im-users-token"}
     expected_fields = {
         "channel", "account_id", "sender_id", "name", "alias", "departments",
         "position", "verified_at", "refreshed_at",
     }
 
     async def scenario():
-        app = admin.application(manager, "im-users-token", manager.settings)
-        async with TestClient(TestServer(app)) as browser:
+        async with support.client(manager) as browser:
+            token = browser.auth
             for headers in ({}, {"Authorization": "Bearer wrong-token"},
                             {**token, "Host": "other.example.test"}):
                 result = await browser.get("/api/im-users", headers=headers)

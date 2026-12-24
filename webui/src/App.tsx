@@ -1,11 +1,12 @@
 import { MenuOutlined } from '@ant-design/icons';
 import { Badge, Breadcrumb, Button, Drawer, Grid, Layout, Result, Space, Typography } from 'antd';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { request } from './api';
+import { AccountMenu } from './components/AccountMenu';
 import { BRAND, Brand, Logo, NavMenu } from './components/NavMenu';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ReviewDrawerProvider } from './components/ReviewDrawer';
-import { GROUP_OF, GROUP_TITLES, useRoute } from './router';
+import { GROUP_OF, GROUP_TITLES, useRoute, type RouteName } from './router';
 import { OverviewPage } from './pages/OverviewPage';
 
 const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m.BotsPage })));
@@ -68,7 +69,7 @@ export function App() {
   const [mobileMenu, setMobileMenu] = useState(false);
   const screens = Grid.useBreakpoint();
   const mobile = !screens.lg;
-  const pages = {
+  const pages: Record<RouteName, ReactNode> = {
     overview: <OverviewPage />,
     bots: <BotsPage />,
     reviews: <ReviewsPage />,
@@ -85,6 +86,8 @@ export function App() {
     'intent-review': <IntentReviewPage />,
     resources: <ResourcesPage />,
     roles: <RolesPage />,
+    // /login is handled before this shell renders (Root.tsx); it is listed only to complete the route names.
+    login: <Result status="404" title="页面不存在" />,
     'not-found': <Result status="404" title="页面不存在" />,
   };
   const group = GROUP_OF[route.path];
@@ -112,7 +115,10 @@ export function App() {
                 { title: route.title },
               ]} />
             </Space>
-            <ServiceStatus />
+            <Space>
+              <ServiceStatus />
+              <AccountMenu />
+            </Space>
           </Layout.Header>
           <Layout.Content className="app-content">
             <ErrorBoundary key={route.name}>

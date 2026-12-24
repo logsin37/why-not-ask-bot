@@ -25,7 +25,6 @@ from bridge.review import DEFAULT_REVIEW_PROMPT
 from bridge.store import Store
 from test_admin_records import add_chat, add_message
 
-TOKEN = {"Authorization": "Bearer fixture-token"}
 MODEL = {"code": "review-model", "name": "审核模型", "baseUrl": "https://review.example/v1", "modelId": "model-a",
          "apiKey": "fixture-api-key"}
 ACCOUNT = {"code": "wecom-a", "name": "甲机器人", "botId": "bot-a", "secret": "fixture-bot-secret", "enabled": True,
@@ -68,8 +67,8 @@ def manager(tmp_path):
     return manager
 
 
-def client(manager) -> TestClient:
-    return TestClient(TestServer(admin.application(manager, "fixture-token", manager.settings)))
+def client(manager):
+    return support.client(manager)
 
 
 def legacy_state(tmp_path, *, review=True) -> SimpleNamespace:
@@ -414,39 +413,39 @@ def test_session_reviewer_api_overrides_then_inherits_and_protects_referenced_re
     async def scenario():
         async with client(manager) as browser:
             assert (await browser.get(url)).status == 401
-            current = await (await browser.get(url, headers=TOKEN)).json()
+            current = await (await browser.get(url, headers=browser.auth)).json()
             assert current == {**session, "reviewerCode": None, "inherited": True, "effectiveReviewerCode": "default"}
-            response = await browser.put(url, json={"reviewerCode": "strict"}, headers=TOKEN)
+            response = await browser.put(url, json={"reviewerCode": "strict"}, headers=browser.auth)
             assert response.status == 200
             assert await response.json() == {**session, "reviewerCode": "strict", "inherited": False,
                                              "effectiveReviewerCode": "strict"}
             # 立即生效：下一次审核就按会话覆盖的审核器。
             assert repository.review_snapshot(message).reviewer_code == "strict"
-            response = await browser.put(url, json={"reviewer_code": None}, headers=TOKEN)  # 也接受 snake_case
+            response = await browser.put(url, json={"reviewer_code": None}, headers=browser.auth)  # 也接受 snake_case
             assert await response.json() == {**session, "reviewerCode": None, "inherited": True,
                                              "effectiveReviewerCode": "default"}
             assert repository.review_snapshot(message).reviewer_code == "default"
             for body in ({"reviewerCode": "strict", "extra": 1}, {}, {"reviewerCode": "Bad Code"}, {"reviewerCode": 1}):
-                assert (await browser.put(url, json=body, headers=TOKEN)).status == 400, body
+                assert (await browser.put(url, json=body, headers=browser.auth)).status == 400, body
             assert (await browser.put("/api/sessions/ses-missing/reviewer", json={"reviewerCode": "strict"},
-                                      headers=TOKEN)).status == 404
-            assert (await browser.put(url, json={"reviewerCode": "no-such-reviewer"}, headers=TOKEN)).status == 400
-            assert (await browser.get("/api/sessions/ses-missing/reviewer", headers=TOKEN)).status == 404
+                                      headers=browser.auth)).status == 404
+            assert (await browser.put(url, json={"reviewerCode": "no-such-reviewer"}, headers=browser.auth)).status == 400
+            assert (await browser.get("/api/sessions/ses-missing/reviewer", headers=browser.auth)).status == 404
             # 被账号默认引用、或被会话覆盖引用的审核器都不能删（409），错误里说明被谁引用。
-            await browser.put(url, json={"reviewerCode": "strict"}, headers=TOKEN)
-            response = await browser.delete("/api/intent-reviewers/default", headers=TOKEN)
+            await browser.put(url, json={"reviewerCode": "strict"}, headers=browser.auth)
+            response = await browser.delete("/api/intent-reviewers/default", headers=browser.auth)
             assert response.status == 409 and "默认审核器" in (await response.json())["error"]
             assert {item["code"]: (item["accounts"], item["sessions"]) for item in
-                    (await (await browser.get("/api/intent-reviewers", headers=TOKEN)).json())["items"]} == {
+                    (await (await browser.get("/api/intent-reviewers", headers=browser.auth)).json())["items"]} == {
                 "default": (["wecom-a"], 0), "strict": ([], 1)}
-            await browser.put("/api/accounts/wecom-a", json={"defaultReviewerCode": None}, headers=TOKEN)
-            response = await browser.delete("/api/intent-reviewers/strict", headers=TOKEN)
+            await browser.put("/api/accounts/wecom-a", json={"defaultReviewerCode": None}, headers=browser.auth)
+            response = await browser.delete("/api/intent-reviewers/strict", headers=browser.auth)
             assert response.status == 409 and "会话" in (await response.json())["error"]  # 只剩会话覆盖在引用
-            await browser.put(url, json={"reviewerCode": None}, headers=TOKEN)
+            await browser.put(url, json={"reviewerCode": None}, headers=browser.auth)
             for code in ("default", "strict"):
-                removed = await browser.delete("/api/intent-reviewers/" + code, headers=TOKEN)
+                removed = await browser.delete("/api/intent-reviewers/" + code, headers=browser.auth)
                 assert removed.status == 200 and await removed.json() == {"code": code, "deleted": True}
-            assert await (await browser.get("/api/intent-reviewers", headers=TOKEN)).json() == {"items": [], "total": 0}
+            assert await (await browser.get("/api/intent-reviewers", headers=browser.auth)).json() == {"items": [], "total": 0}
 
     asyncio.run(scenario())
 
@@ -456,45 +455,45 @@ def test_account_api_binds_reviewer_and_reply_style_and_rejects_the_old_file_pat
 
     async def scenario():
         async with client(manager) as browser:
-            await browser.post("/api/models", json=MODEL, headers=TOKEN)
+            await browser.post("/api/models", json=MODEL, headers=browser.auth)
             await browser.post("/api/prompts", json={"code": "talk", "name": "口吻", "content": "简短",
-                                                     "scene": "reply_style"}, headers=TOKEN)
-            await browser.post("/api/roles", json={"code": "chat", "name": "对话"}, headers=TOKEN)
+                                                     "scene": "reply_style"}, headers=browser.auth)
+            await browser.post("/api/roles", json={"code": "chat", "name": "对话"}, headers=browser.auth)
             await browser.post("/api/intent-reviewers", json={"code": "base", "name": "基础审核", "modelCode": "review-model",
-                                                              "promptCode": "intent_review"}, headers=TOKEN)
+                                                              "promptCode": "intent_review"}, headers=browser.auth)
             # 新账号不会自动获得审核器；旧的回复风格文件路径字段不再接受，也不再返回。
-            created = await browser.post("/api/accounts", json=ACCOUNT, headers=TOKEN)
+            created = await browser.post("/api/accounts", json=ACCOUNT, headers=browser.auth)
             assert created.status == 201
             account = await created.json()
             assert account["defaultReviewerCode"] is None and account["replyStylePromptCode"] is None
             assert "defaultReplyStyleMarkdownPath" not in account
             rejected = await browser.post("/api/accounts", json={**ACCOUNT, "code": "wecom-b", "botId": "bot-b",
                                                                  "defaultReplyStyleMarkdownPath": "/somewhere/style.md"},
-                                          headers=TOKEN)
+                                          headers=browser.auth)
             assert rejected.status == 400 and "defaultReplyStyleMarkdownPath" in (await rejected.json())["error"]
             assert (await browser.put("/api/accounts/wecom-a", json={"defaultReplyStyleMarkdownPath": None},
-                                      headers=TOKEN)).status == 400
+                                      headers=browser.auth)).status == 400
             # 引用必须存在，用途要相符。
             for body, needle in (({"defaultReviewerCode": "missing"}, "不存在的审核器"),
                                  ({"replyStylePromptCode": "intent_review"}, "只能绑定回复风格"),
                                  ({"replyStylePromptCode": "missing"}, "不存在")):
-                response = await browser.put("/api/accounts/wecom-a", json=body, headers=TOKEN)
+                response = await browser.put("/api/accounts/wecom-a", json=body, headers=browser.auth)
                 assert response.status == 400 and needle in (await response.json())["error"], body
             saved = await (await browser.put("/api/accounts/wecom-a", json={"defaultReviewerCode": "base",
-                                                                            "replyStylePromptCode": "talk"}, headers=TOKEN)).json()
+                                                                            "replyStylePromptCode": "talk"}, headers=browser.auth)).json()
             assert (saved["defaultReviewerCode"], saved["replyStylePromptCode"]) == ("base", "talk")
             # 审核器与回复风格每次使用时读状态库：改绑不用重启桥接。
             assert saved["connectionChanged"] is False and saved["restartRequired"] is False
             assert repository.reply_style_prompt("wecom-a") == "简短"
             message = InboundMessage("wecom-a", "m1", "single", "user-1", "user-1", "你好")
             assert repository.review_snapshot(message).reviewer_code == "base"
-            reviewer = await (await browser.get("/api/intent-reviewers/base", headers=TOKEN)).json()
+            reviewer = await (await browser.get("/api/intent-reviewers/base", headers=browser.auth)).json()
             assert reviewer["accounts"] == ["wecom-a"] and reviewer["sessions"] == 0 and reviewer["ready"] is True
             # 账号绑定的回复风格提示词不能删；解除绑定后可以删。
-            response = await browser.delete("/api/prompts/talk", headers=TOKEN)
+            response = await browser.delete("/api/prompts/talk", headers=browser.auth)
             assert response.status == 409 and "回复风格" in (await response.json())["error"]
-            await browser.put("/api/accounts/wecom-a", json={"replyStylePromptCode": None}, headers=TOKEN)
+            await browser.put("/api/accounts/wecom-a", json={"replyStylePromptCode": None}, headers=browser.auth)
             assert repository.reply_style_prompt("wecom-a") is None
-            assert (await browser.delete("/api/prompts/talk", headers=TOKEN)).status == 200
+            assert (await browser.delete("/api/prompts/talk", headers=browser.auth)).status == 200
 
     asyncio.run(scenario())

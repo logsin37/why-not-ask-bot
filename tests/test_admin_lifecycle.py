@@ -15,7 +15,6 @@ from bridge.main import state_lock
 from bridge.opencode import OpenCodeError
 from test_admin_records import add_attachment, add_chat, add_delivery, add_task
 
-TOKEN = {"Authorization": "Bearer fixture-token"}
 START, RESTART = "/api/bridge/start", "/api/bridge/restart"
 # 启停做完之后读到的状态：桥接在运行，没有操作占着 manager.lock。
 RUNNING = {"running": True, "busy": False, "error": "", "connected": {}}
@@ -90,11 +89,11 @@ def bridge(tmp_path, monkeypatch):
 
 
 def client(manager):
-    app = admin.application(manager, "fixture-token", manager.settings)
+    app = admin.application(manager, manager.settings)
     for path in (START, RESTART):
         handlers = [route.handler for route in app.router.routes() if route.resource.canonical == path]
         assert [handler.__module__ for handler in handlers] == [admin_lifecycle.__name__]
-    return TestClient(TestServer(app))
+    return support.client_app(app, manager)
 
 
 @pytest.mark.parametrize("model_appears", [True, False])
@@ -161,16 +160,16 @@ def test_start_runs_the_configured_bridge_and_remembers_it(bridge):
         async with client(manager) as browser:
             # 执行模型不在 OpenCode 提供的列表里：说明原因，不启动，也不留下运行标记。
             opencode.offered = "other"
-            refused = await browser.post(START, json={}, headers=TOKEN)
+            refused = await browser.post(START, json={}, headers=browser.auth)
             assert refused.status == 400 and "未提供所选执行模型" in (await refused.json())["error"]
             assert manager.worker is None and manager.error == "" and not manager.resume_flag.exists()
             opencode.offered = "test"
-            response = await browser.post(START, json={}, headers=TOKEN)
+            response = await browser.post(START, json={}, headers=browser.auth)
             assert response.status == 200 and await response.json() == RUNNING
             assert manager.worker is not None and manager.bridge is started[0]
             assert list(manager.bridge.accounts) == ["wecom-a"] and manager.resume_flag.read_text() == "enabled\n"
             # 已经在运行时再启动是空操作：不重新预检，也不换 worker。
-            again = await browser.post(START, json={}, headers=TOKEN)
+            again = await browser.post(START, json={}, headers=browser.auth)
             assert again.status == 200 and await again.json() == RUNNING
             assert opencode.calls == 2 and started == [manager.bridge]
             await manager.stop()
@@ -187,7 +186,7 @@ def test_start_reports_an_unreachable_opencode_without_starting(bridge, failure,
     async def scenario():
         opencode.error = failure
         async with client(manager) as browser:
-            response = await browser.post(START, json={}, headers=TOKEN)
+            response = await browser.post(START, json={}, headers=browser.auth)
             assert response.status == 400 and (await response.json()) == {"error": message}
             assert manager.worker is None and started == [] and not manager.resume_flag.exists()
 
@@ -201,7 +200,7 @@ def test_start_reports_a_worker_that_fails_to_run(bridge):
         async with client(manager) as browser:
             # 状态目录被别的桥接进程占着：worker 起不来，接口如实返回失败。
             with state_lock(manager.home):
-                response = await browser.post(START, json={}, headers=TOKEN)
+                response = await browser.post(START, json={}, headers=browser.auth)
             assert response.status == 400 and (await response.json()) == {"error": "已有桥接进程使用该状态目录"}
             assert manager.worker is None and manager.error == "已有桥接进程使用该状态目录"
             assert started == [] and not manager.resume_flag.exists()
@@ -226,7 +225,7 @@ def test_start_does_not_pass_off_a_bridge_that_exits_at_once(tmp_path, monkeypat
 
     async def scenario():
         async with client(manager) as browser:
-            response = await browser.post(START, json={}, headers=TOKEN)
+            response = await browser.post(START, json={}, headers=browser.auth)
             # worker 在就绪后立刻退出：start() 正常返回，但桥接并没有在运行。
             assert response.status == 500 and (await response.json()) == {"error": "后台操作失败：RuntimeError。"}
             assert manager.worker is None and not manager.resume_flag.exists()
@@ -240,7 +239,7 @@ def test_start_stops_the_bridge_when_the_run_preference_cannot_be_saved(bridge):
     async def scenario():
         async with client(manager) as browser:
             manager.resume_flag = manager.home / "config"  # 一个目录：标记写不进去。
-            response = await browser.post(START, json={}, headers=TOKEN)
+            response = await browser.post(START, json={}, headers=browser.auth)
             error = (await response.json())["error"]
             assert response.status == 500 and error.startswith("本机配置、目录或状态库操作失败：")
             # 不留下一个“正在运行、但下次启动管理服务不会恢复”的桥接。
@@ -248,7 +247,7 @@ def test_start_stops_the_bridge_when_the_run_preference_cannot_be_saved(bridge):
             # 本来就在运行的桥接（开机恢复拉起的）不受影响：对它再启动是空操作，不写标记，也不会被停掉。
             await manager.resume(start_bridge=True)
             running = manager.worker
-            response = await browser.post(START, json={}, headers=TOKEN)
+            response = await browser.post(START, json={}, headers=browser.auth)
             assert response.status == 200 and await response.json() == RUNNING and manager.worker is running
             await manager.stop()
 
@@ -268,13 +267,13 @@ def test_restart_stops_the_old_bridge_only_after_the_new_config_checks_out(bridg
             assert manager.bridge.accounts["wecom-a"].mention_prefix is None  # 旧桥接仍用启动时读到的账号
             # 意图审核不可用：拒绝重启，旧桥接照常运行。
             repository.update_model("review-model", inputs.ModelUpdate(apiKey=None))
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             assert response.status == 400 and "意图审核" in (await response.json())["error"]
             assert manager.worker is old and opencode.calls == 1 and not manager.resume_flag.exists()
             # 执行模型不可用：同样拒绝，预检过不了就不停旧桥接。
             repository.update_model("review-model", inputs.ModelUpdate(apiKey="fixture-key"))
             opencode.offered = "other"
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             assert response.status == 400 and "未提供所选执行模型" in (await response.json())["error"]
             assert manager.worker is old and opencode.calls == 2 and started == [manager.bridge]
             # 预检期间有任务开始执行：停之前再查一次，照样拒绝。
@@ -284,14 +283,14 @@ def test_restart_stops_the_old_bridge_only_after_the_new_config_checks_out(bridg
                 occupy(repository, state="running", seq=1)
 
             opencode.during_inspect = new_task
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             assert response.status == 409 and "任务在执行" in (await response.json())["error"]
             assert manager.worker is old and opencode.calls == 3
             # 任务结束后重启：旧 worker 先停下，新 worker 用的是改动后的账号；运行标记随之写下。
             opencode.during_inspect = None
             with repository.db:
                 repository.db.execute("UPDATE tasks SET state='succeeded'")
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             assert response.status == 200 and await response.json() == RUNNING
             assert opencode.calls == 4  # 只预检一次，start() 直接用预检得到的启动配置
             assert [worker.finished for worker in started] == [True, False]
@@ -312,7 +311,7 @@ def test_restart_refuses_while_the_old_bridge_has_unfinished_work(bridge, state,
             await manager.resume(start_bridge=True)
             old, calls = manager.worker, opencode.calls
             occupy(manager.repository(), state, delivery, attachment)
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             if blocked:
                 assert response.status == 409 and "才能重启" in (await response.json())["error"]
                 # 拒绝发生在预检之前：旧桥接照常运行，状态库里的记录原样保留。
@@ -332,7 +331,7 @@ def test_restart_without_a_running_bridge_starts_it(bridge):
 
     async def scenario():
         async with client(manager) as browser:
-            response = await browser.post(RESTART, json={}, headers=TOKEN)
+            response = await browser.post(RESTART, json={}, headers=browser.auth)
             assert response.status == 200 and await response.json() == RUNNING
             assert manager.worker is not None and started == [manager.bridge] and manager.resume_flag.is_file()
             await manager.stop()
@@ -349,7 +348,7 @@ def test_lifecycle_requests_wait_for_resume_and_share_its_lock(bridge):
         resume = asyncio.create_task(manager.resume(start_bridge=True))  # 开机恢复正持有 manager.lock 做预检
         async with client(manager) as browser:
             await asyncio.sleep(0.05)
-            request = asyncio.create_task(browser.post(START, json={}, headers=TOKEN))
+            request = asyncio.create_task(browser.post(START, json={}, headers=browser.auth))
             await asyncio.sleep(0.05)
             assert opencode.calls == 1 and manager.status()["busy"] and not request.done()
             gate.set()
@@ -400,19 +399,19 @@ def test_lifecycle_writes_need_auth_same_origin_and_json(bridge):
         async with client(manager) as browser:
             for path in (START, RESTART):
                 assert (await browser.post(path, json={})).status == 401
-                foreign = await browser.post(path, json={}, headers={**TOKEN, "Host": "example.test"})
+                foreign = await browser.post(path, json={}, headers={**browser.auth, "Host": "example.test"})
                 assert foreign.status == 403
-                cross = await browser.post(path, json={}, headers={**TOKEN, "Origin": "https://evil.example"})
+                cross = await browser.post(path, json={}, headers={**browser.auth, "Origin": "https://evil.example"})
                 assert cross.status == 403
-                form = await browser.post(path, data="x", headers={**TOKEN, "Content-Type": "text/plain"})
+                form = await browser.post(path, data="x", headers={**browser.auth, "Content-Type": "text/plain"})
                 assert form.status == 415
-                assert (await browser.get(path, headers=TOKEN)).status == 405
+                assert (await browser.get(path, headers=browser.auth)).status == 405
             assert manager.worker is None and started == [] and opencode.calls == 0
             origin = f"http://127.0.0.1:{browser.server.port}"
-            browser_headers = {**TOKEN, "Origin": origin, "Sec-Fetch-Site": "same-origin"}
+            browser_headers = {**browser.auth, "Origin": origin, "Sec-Fetch-Site": "same-origin"}
             response = await browser.post(START, json={}, headers=browser_headers)
             assert response.status == 200 and await response.json() == RUNNING
-            assert (await browser.post(RESTART, json={}, headers=TOKEN)).status == 200  # 已授权的本机非浏览器客户端
+            assert (await browser.post(RESTART, json={}, headers=browser.auth)).status == 200  # 已授权的本机非浏览器客户端
             assert len(started) == 2
             await manager.stop()
 

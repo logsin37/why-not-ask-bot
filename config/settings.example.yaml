@@ -7,10 +7,10 @@
 parallel_tasks: 4 # 修改后须重启服务。同一会话仍按顺序执行。
 
 admin:
-  port: 0 # 0 使用随机本机端口；通过 FRP 转发时填固定端口，例如 8765。
-  username: "admin" # HTTP Basic 登录用户名。
-  password: null # 设置长随机密码后启用 HTTP Basic；null 保留本机令牌模式。
-  # public_origin: "https://bridge.example.com" # 经 HTTPS 反代时填写实际域名，需同时设置固定端口和密码。
+  port: 8765 # 可省略，默认 8765；使用其他端口时填写 1–65535。
+  username: "admin" # 必填，管理台登录用户名。
+  password: null # 启动前替换为长随机密码，不能为空。
+  # public_origin: "https://bridge.example.com" # 经 HTTPS 反代时填写实际管理台源地址。
 
 opencode:
   cli: "opencode" # 可执行文件名或绝对路径。

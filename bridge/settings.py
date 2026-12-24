@@ -1,6 +1,7 @@
 """启动配置 settings.yaml：只含 data_root、admin、opencode、parallel_tasks、encryption_key。
 
 账号、权限、模型与审核配置都在状态库的关系表里，由管理 API 维护；这个文件只管进程启动所需的内容。
+admin 是管理台的登录用户名和密码，两项都必须填写；缺少时启动失败，说明里只有字段名和提示。
 """
 
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from pydantic import Field, PrivateAttr, SecretStr, ValidationError, ValidationInfo, field_validator, model_validator
 
-from .config import MODEL, AdminConfig, OpenCodeConfig, absolute_path, inside, private_directories, read_yaml
+from .config import MODEL, AdminCredentials, OpenCodeConfig, absolute_path, inside, private_directories, read_yaml
 from .crypto import parse_key
 from .domain import Account, StrictModel
 from .platform_paths import DEFAULT_HOME, SYSTEM_TEMP, resolve_home
@@ -28,7 +29,7 @@ def default_cli() -> str:
 
 class Settings(StrictModel):
     data_root: str | None = None
-    admin: AdminConfig = Field(default_factory=AdminConfig)
+    admin: AdminCredentials
     opencode: OpenCodeConfig = Field(default_factory=OpenCodeConfig)
     parallel_tasks: int = Field(default=4, ge=1, le=32)
     encryption_key: SecretStr = Field(repr=False, exclude=True)
@@ -39,6 +40,14 @@ class Settings(StrictModel):
     @classmethod
     def validate_encryption_key(cls, value: SecretStr) -> SecretStr:
         parse_key(value.get_secret_value())  # 不合要求时抛 CryptoError（ValueError），由 Pydantic 归入校验错误。
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_admin(cls, value):
+        """没写 admin 段或写成 null 时按空段校验，由 AdminCredentials 报出要填写的两项。"""
+        if isinstance(value, dict) and value.get("admin") is None:
+            return {**value, "admin": {}}
         return value
 
     @model_validator(mode="after")
@@ -72,7 +81,8 @@ class Settings(StrictModel):
 
 def load_settings(path: Path, *, home: Path | None = None) -> Settings:
     if not path.is_file():
-        raise ValueError(f"缺少启动配置 {path}：请参照 config/settings.example.yaml 创建并填写 encryption_key。")
+        raise ValueError(f"缺少启动配置 {path}：请参照 config/settings.example.yaml 创建，并填写 admin.username、"
+                         "admin.password 和 encryption_key。")
     if path.suffix == ".toml":
         with path.open("rb") as handle:
             data = tomllib.load(handle)
@@ -91,7 +101,7 @@ def load_settings(path: Path, *, home: Path | None = None) -> Settings:
         settings = Settings.model_validate(data, context={"home": home or resolve_home()})
     except ValidationError as error:
         # 只报字段与说明：Pydantic 的原始错误带输入值，里面有管理密码和加密密钥。
-        details = "；".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in
+        details = "；".join(f"{'.'.join(map(str, item['loc']))}: {item['msg'].removeprefix('Value error, ')}" for item in
                             error.errors(include_input=False, include_context=False, include_url=False))
         raise ValueError(f"启动配置无效（{path}）：{details}") from None
     settings._source_path = path.resolve()
