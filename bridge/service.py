@@ -23,6 +23,7 @@ from .schedule import (
     current_decision, dispatch_scope_current, parallel_paths, scope_current, stored_message, target_scope,
 )
 from .scope import CONTEXT_FILE, context_path, publish
+from .scheduled_tasks import ScheduledTask, due_at_startup
 from .store import COMMAND_EXECUTED, Store
 
 log = logging.getLogger(__name__)
@@ -206,6 +207,8 @@ def session_workspace(root: Path, account_id: str, chat_key: str) -> Path:
 
 # 定时任务类型：写进 scheduled_tasks.task_type，管理台按它选择详情组件。目前只有附件清理。
 ATTACHMENT_CLEANUP = "attachment_cleanup"
+# 重启补做的最小间隔（与正常午夜计划分开）；附件清理默认 24 小时。
+ATTACHMENT_CLEANUP_INTERVAL = 24 * 60 * 60
 RUN_ITEMS_MAX = 50  # 定时任务详情里逐项列出的上限，超出只计数
 
 
@@ -1060,19 +1063,37 @@ class Bridge:
         self.store.scheduled_task_finish(task_id, "completed", dict(detail()) if detail is not None else None)
         return task_id
 
-    async def cleanup_loop(self):
-        """启动后补做已到期的清理，此后每天当地 00:00 运行一次；每次执行留一条定时任务记录。"""
-        while True:
+    def attachment_cleanup_task(self) -> ScheduledTask:
+        """附件清理任务声明：当地 00:00 计划、默认间隔 24 小时。"""
+        report = CleanupReport()
+
+        def clean():
+            nonlocal report
             report = CleanupReport()
+            removed = self.cleanup_attachments(report=report)
+            if removed:
+                log.info("attachments cleaned")
+            return removed
 
-            def clean():
-                removed = self.cleanup_attachments(report=report)
-                if removed:
-                    log.info("attachments cleaned")
-                return removed
+        return ScheduledTask(ATTACHMENT_CLEANUP, ATTACHMENT_CLEANUP_INTERVAL, attachment_cleanup_plan,
+                             clean, lambda: report.detail())
 
-            self.run_scheduled(ATTACHMENT_CLEANUP, clean, report.detail)
-            await asyncio.sleep(seconds_until_midnight())
+    async def cleanup_loop(self):
+        """附件清理正常入口：委托通用定时循环，按附件任务声明执行与等待。"""
+        await self.scheduled_loop(self.attachment_cleanup_task())
+
+    async def scheduled_loop(self, task: ScheduledTask):
+        """通用定时任务循环：启动按该类型历史决定是否执行，此后等待任务声明的下一个计划点。"""
+        def run_once():
+            self.run_scheduled(task.task_type, task.work, task.detail)
+
+        if due_at_startup(time.time(), self.store.scheduled_task_last_started(task.task_type), task):
+            run_once()
+        while True:
+            now = time.time()
+            _, next_plan = task.plan(now)
+            await asyncio.sleep(max(0.0, next_plan - now))
+            run_once()
 
     async def run(self, channels, stopping: asyncio.Event):
         try:
@@ -1101,9 +1122,21 @@ class Bridge:
             await self.attach.stop()
 
 
+def local_midnight_bounds(now: float) -> tuple[float, float]:
+    """当前当地日期的 00:00（最近计划点）与次日当地 00:00（下一个计划点）的时间戳。"""
+    local = datetime.fromtimestamp(now).astimezone()
+    following = datetime.combine(local.date() + timedelta(days=1), datetime_time.min).astimezone()
+    previous = datetime.combine(local.date(), datetime_time.min).astimezone()
+    return previous.timestamp(), following.timestamp()
+
+
 def seconds_until_midnight(now: float | None = None) -> float:
     """到下一个当地 00:00 的秒数。当地时区取系统时区，与管理台按日统计的约定一致。"""
     moment = time.time() if now is None else now
-    local = datetime.fromtimestamp(moment).astimezone()
-    following = datetime.combine(local.date() + timedelta(days=1), datetime_time.min).astimezone()
-    return max(1.0, following.timestamp() - moment)
+    _, following = local_midnight_bounds(moment)
+    return max(1.0, following - moment)
+
+
+def attachment_cleanup_plan(now: float) -> tuple[float, float]:
+    """附件清理的计划点：最近一个当地 00:00（含此刻）和下一个真实的当地 00:00。"""
+    return local_midnight_bounds(now)

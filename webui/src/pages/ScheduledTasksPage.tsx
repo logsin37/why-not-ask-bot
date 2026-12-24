@@ -49,7 +49,7 @@ export function ScheduledTasksPage() {
     <>
       <PageHeader
         title="定时任务记录"
-        description="桥接启动后和每天当地 00:00 执行的定时任务，每执行一次记一行，最新的在最上面。点「详情」查看逐项结果。"
+        description="定时任务按各自计划执行（附件清理为每天当地 00:00，默认间隔 24 小时）：首次启动立即执行，重启仅在最近计划点漏跑（上次实际开始早于该点）且距上次开始已满该任务默认间隔时才补做一次，跳过不记新行。每执行一次记一行，最新的在最上面。点「详情」查看逐项结果。"
         extra={<RefreshButton loading={state.loading} onClick={state.reload} />}
       />
       {state.error && <LoadError error={state.error} onRetry={state.reload} />}
@@ -65,7 +65,7 @@ export function ScheduledTasksPage() {
           emptyText: (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description={state.error ? '数据未加载，请先重试' : '还没有定时任务记录：桥接启动后执行第一轮'}
+              description={state.error ? '数据未加载，请先重试' : '还没有定时任务记录：首次启动会执行第一轮，重启跳过不记新行'}
             />
           ),
         }}

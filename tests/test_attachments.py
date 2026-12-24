@@ -13,8 +13,10 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -28,6 +30,7 @@ from bridge.attach import LAUNCHER_NAME, TASK_PLACEHOLDER, launcher_directory, s
 from bridge.config import Config
 from bridge.domain import Account, DeliveryRejected, InboundMessage, NotSent, RoleBinding
 from bridge.review import ReviewDecision
+from bridge.scheduled_tasks import ScheduledTask, due_at_startup
 from bridge.service import ATTACHMENT_UNAVAILABLE, Bridge, attachment_section, seconds_until_midnight
 from bridge.store import Store, attachment_stop_text
 
@@ -1077,15 +1080,43 @@ def scheduled(bridge):
     return [dict(row) for row in bridge.store.db.execute("SELECT * FROM scheduled_tasks ORDER BY id")]
 
 
+def seed_scheduled(bridge, task_type, started_at, *, status="completed", finished_at=None, detail=None):
+    task_id = "st-" + uuid4().hex[:16]
+    with bridge.store.db:
+        bridge.store.db.execute("""
+            INSERT INTO scheduled_tasks(task_id,task_type,started_at,finished_at,status,detail_json)
+            VALUES (?,?,?,?,?,?)
+        """, (task_id, task_type, started_at, finished_at, status,
+              None if detail is None else json.dumps(detail)))
+    return task_id
+
+
+@contextmanager
+def local_timezone(name):
+    previous = os.environ.get("TZ")
+    os.environ["TZ"] = name
+    time.tzset()
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous
+        time.tzset()
+
+
 async def cleanup_round(bridge, monkeypatch):
     """让 cleanup_loop 完整跑一轮：这一轮记完结果后停在等待下一个午夜的位置。"""
     waiting = asyncio.Event()
 
     def park(now=None):
         waiting.set()
-        return HOUR
+        previous, _ = real_bounds(now)
+        return previous, now + HOUR
 
-    monkeypatch.setattr(service, "seconds_until_midnight", park)
+    real_bounds = service.local_midnight_bounds
+    monkeypatch.setattr(service, "local_midnight_bounds", park)
     loop = asyncio.create_task(bridge.cleanup_loop())
     try:
         await asyncio.wait_for(waiting.wait(), 10)
@@ -1152,6 +1183,8 @@ def test_cleanup_loop_records_each_round_with_counts_and_deferred_attachments(tm
             moved = tmp_path / "moved"
             os.rename(unchecked_artifacts, moved)
             os.symlink(moved, unchecked_artifacts)
+            # 新一轮按正常周期再执行一次；启动判断放行以复用同一入口。
+            monkeypatch.setattr(service, "due_at_startup", lambda *args: True)
             await cleanup_round(bridge, monkeypatch)
             assert len(scheduled(bridge)) == 2 and scheduled(bridge)[0] == first  # 旧记录不被改写
             assert json.loads(scheduled(bridge)[1]["detail_json"]) == {
@@ -1189,6 +1222,7 @@ def test_cleanup_loop_records_errors_and_keeps_raising_database_errors(tmp_path,
                 raise sqlite3.OperationalError("disk I/O error")
 
             monkeypatch.setattr(bridge.store, "expired_attachments", corrupt)
+            monkeypatch.setattr(service, "due_at_startup", lambda *args: True)
             with pytest.raises(sqlite3.OperationalError):
                 await bridge.cleanup_loop()
             records = scheduled(bridge)
@@ -1248,6 +1282,260 @@ def test_cleanup_loop_startup_with_nothing_due_records_zero_counts(tmp_path, mon
     asyncio.run(scenario())
 
 
+def test_attachment_startup_due_boundaries():
+    task = ScheduledTask(service.ATTACHMENT_CLEANUP, service.ATTACHMENT_CLEANUP_INTERVAL,
+                         service.attachment_cleanup_plan, lambda: None)
+    with local_timezone("Asia/Shanghai"):
+        tz = ZoneInfo("Asia/Shanghai")
+
+        def at(day, hour):
+            return datetime(2026, 12, day, hour, 0, tzinfo=tz).timestamp()
+
+        assert due_at_startup(at(24, 12), None, task)  # 无历史保留启动初次执行
+        assert not due_at_startup(at(24, 12), at(24, 11), task)  # 同日重启，当天计划已覆盖
+        assert not due_at_startup(at(24, 12), at(24, 0), task)  # 恰在午夜已执行，当天不再补
+        assert not due_at_startup(at(24, 0), at(24, 0), task)  # 此刻恰在午夜且刚执行
+        assert not due_at_startup(at(24, 12), at(23, 13), task)  # 漏跑但未满 24 小时
+        assert due_at_startup(at(24, 12), at(23, 12), task)  # 满 24 小时等号即补一次
+        assert due_at_startup(at(24, 0), at(23, 0), task)  # 恰在次日午夜且满 24 小时
+
+
+def test_attachment_cleanup_plan_uses_local_timezone_across_dst():
+    with local_timezone("America/New_York"):
+        tz = ZoneInfo("America/New_York")
+        noon = datetime(2026, 3, 8, 12, 0, tzinfo=tz).timestamp()
+        previous, following = service.attachment_cleanup_plan(noon)
+        assert previous == datetime(2026, 3, 8, 0, 0, tzinfo=tz).timestamp()
+        assert following == datetime(2026, 3, 9, 0, 0, tzinfo=tz).timestamp()
+
+
+def test_attachment_cleanup_plan_reports_true_next_midnight_within_last_second():
+    with local_timezone("Asia/Shanghai"):
+        tz = ZoneInfo("Asia/Shanghai")
+        midnight = datetime(2026, 12, 25, 0, 0, tzinfo=tz).timestamp()
+        now = midnight - 0.25
+        previous, following = service.attachment_cleanup_plan(now)
+        assert previous == datetime(2026, 12, 24, 0, 0, tzinfo=tz).timestamp()
+        assert following == midnight
+        assert seconds_until_midnight(now) == 1.0  # 旧包装保留原有 1 秒下限
+
+
+@pytest.mark.parametrize(("last_started", "interval", "expected"), [
+    (None, 2 * HOUR, True),
+    ("base-1", 2 * HOUR + 1, True),
+    ("base-1", 2 * HOUR + 2, False),
+    ("base+1h", HOUR, False),
+], ids=["no-history", "interval-equal", "under-interval", "plan-covered"])
+def test_generic_startup_due_uses_declared_plan_and_interval(last_started, interval, expected):
+    base = 1_800_000_000.0
+    now = base + 2 * HOUR
+    if last_started == "base-1":
+        last_started = base - 1
+    elif last_started == "base+1h":
+        last_started = base + HOUR
+    task = ScheduledTask("virtual_job", interval, lambda at: (base, base + 5 * HOUR + 17 * 60), lambda: None)
+    assert due_at_startup(now, last_started, task) is expected
+
+
+@pytest.mark.parametrize(("last_local", "expected_runs"), [
+    (datetime(2026, 12, 24, 11, 0), 0),
+    (datetime(2026, 12, 23, 13, 0), 0),
+    (datetime(2026, 12, 23, 12, 0), 1),
+    (datetime(2026, 12, 21, 12, 0), 1),
+], ids=["same-day", "missed-under-24h", "exact-24h", "missed-multiple-days"])
+def test_cleanup_loop_startup_skips_or_catches_up_by_history(tmp_path, monkeypatch, last_local, expected_runs):
+    tz = ZoneInfo("Asia/Shanghai")
+    fixed_now = datetime(2026, 12, 24, 12, 0, tzinfo=tz).timestamp()
+    with local_timezone("Asia/Shanghai"):
+        real_due = service.due_at_startup
+        monkeypatch.setattr(service, "due_at_startup",
+                            lambda _now, last, task: real_due(fixed_now, last, task))
+
+        async def scenario():
+            bridge = make_bridge(tmp_path)
+            try:
+                seed_scheduled(bridge, service.ATTACHMENT_CLEANUP, last_local.replace(tzinfo=tz).timestamp())
+                await cleanup_round(bridge, monkeypatch)
+                rows = scheduled(bridge)
+                assert len(rows) == 1 + expected_runs
+                if expected_runs:
+                    assert rows[-1]["task_type"] == service.ATTACHMENT_CLEANUP
+                    assert rows[-1]["status"] == "completed"
+                else:
+                    assert rows[0]["status"] == "completed"
+            finally:
+                bridge.store.close()
+
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", ["completed", "error", "running"])
+def test_cleanup_loop_skips_startup_for_any_history_status(tmp_path, monkeypatch, status):
+    tz = ZoneInfo("Asia/Shanghai")
+    fixed_now = datetime(2026, 12, 24, 12, 0, tzinfo=tz).timestamp()
+    with local_timezone("Asia/Shanghai"):
+        real_due = service.due_at_startup
+        monkeypatch.setattr(service, "due_at_startup",
+                            lambda _now, last, task: real_due(fixed_now, last, task))
+
+        async def scenario():
+            bridge = make_bridge(tmp_path)
+            try:
+                seed_scheduled(bridge, service.ATTACHMENT_CLEANUP, fixed_now - HOUR, status=status)
+                await cleanup_round(bridge, monkeypatch)
+                rows = scheduled(bridge)
+                assert len(rows) == 1 and rows[0]["status"] == status
+            finally:
+                bridge.store.close()
+
+        asyncio.run(scenario())
+
+
+def test_cleanup_loop_uses_recovered_error_started_at_not_recovery_finished_at(tmp_path, monkeypatch):
+    async def scenario():
+        bridge = make_bridge(tmp_path)
+        try:
+            old_started = time.time() - 3 * DAY
+            task_id = seed_scheduled(bridge, service.ATTACHMENT_CLEANUP, old_started, status="running")
+            bridge.store.register([])
+            recovered, = scheduled(bridge)
+            assert (recovered["task_id"], recovered["status"]) == (task_id, "error")
+            assert recovered["started_at"] == old_started
+            assert recovered["finished_at"] is not None and recovered["finished_at"] > old_started
+            await cleanup_round(bridge, monkeypatch)
+            rows = scheduled(bridge)
+            assert len(rows) == 2
+            assert rows[0]["status"] == "error"
+            assert (rows[1]["task_type"], rows[1]["status"]) == (service.ATTACHMENT_CLEANUP, "completed")
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_cleanup_loop_runs_at_normal_midnight_without_startup_interval(tmp_path, monkeypatch):
+    async def scenario():
+        bridge = make_bridge(tmp_path)
+        try:
+            sleeps = []
+            parked = asyncio.Event()
+            real_bounds = service.local_midnight_bounds
+
+            def night(now):
+                sleeps.append(now)
+                previous, _ = real_bounds(now)
+                if len(sleeps) == 1:
+                    return previous, now
+                parked.set()
+                return previous, now + HOUR
+
+            monkeypatch.setattr(service, "local_midnight_bounds", night)
+            loop = asyncio.create_task(bridge.cleanup_loop())
+            try:
+                await asyncio.wait_for(parked.wait(), 10)
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+            rows = scheduled(bridge)
+            assert [row["task_type"] for row in rows] == [service.ATTACHMENT_CLEANUP, service.ATTACHMENT_CLEANUP]
+            assert [row["status"] for row in rows] == ["completed", "completed"]
+            assert len(sleeps) == 2  # 启动后等待下一次午夜；午夜执行后再等下一轮，不回放多天
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
+def test_generic_scheduled_loop_uses_task_declaration(tmp_path):
+    async def scenario():
+        virtual_type = "virtual_poll"
+        virtual_interval = 2 * HOUR
+        period = 5 * HOUR + 17 * 60  # 非午夜、非 24 小时计划
+        anchor = time.time() - 2 * HOUR
+
+        def plans(now):
+            previous = anchor + ((now - anchor) // period) * period
+            return previous, previous + period
+
+        # 1) 声明类型独立查历史，且按声明的 2 小时间隔（远小于 24 小时）补跑一次。
+        bridge = make_bridge(tmp_path / "run")
+        try:
+            seed_scheduled(bridge, service.ATTACHMENT_CLEANUP, time.time() - HOUR)
+            seed_scheduled(bridge, virtual_type, anchor - HOUR, status="error")
+            fired = asyncio.Event()
+
+            def work():
+                fired.set()
+
+            task = ScheduledTask(virtual_type, virtual_interval, plans, work, lambda: {"kind": "virtual"})
+            loop = asyncio.create_task(bridge.scheduled_loop(task))
+            try:
+                await asyncio.wait_for(fired.wait(), 10)
+                await asyncio.sleep(0)
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+            rows = scheduled(bridge)
+            assert [row["task_type"] for row in rows] == [service.ATTACHMENT_CLEANUP, virtual_type, virtual_type]
+            assert rows[1]["status"] == "error"
+            assert (rows[2]["status"], json.loads(rows[2]["detail_json"])) == ("completed", {"kind": "virtual"})
+        finally:
+            bridge.store.close()
+
+        # 2) 计划点已覆盖但已满声明间隔：仍跳过且不写新记录（证明判断看任务声明的计划点）。
+        bridge = make_bridge(tmp_path / "skip")
+        try:
+            seed_scheduled(bridge, virtual_type, anchor + 30 * 60)
+            settled = asyncio.Event()
+            plan_calls = 0
+
+            def tracked_plans(now):
+                nonlocal plan_calls
+                plan_calls += 1
+                if plan_calls >= 2:
+                    settled.set()
+                return plans(now)
+
+            task = ScheduledTask(virtual_type, HOUR, tracked_plans, lambda: None)
+            loop = asyncio.create_task(bridge.scheduled_loop(task))
+            try:
+                await asyncio.wait_for(settled.wait(), 10)
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+            rows = scheduled(bridge)
+            assert len(rows) == 1 and rows[0]["status"] == "completed"
+        finally:
+            bridge.store.close()
+
+        # 3) 错过计划点但未满声明间隔（3 小时 < 声明的 4 小时）：同样跳过不写记录。
+        bridge = make_bridge(tmp_path / "short")
+        try:
+            seed_scheduled(bridge, virtual_type, anchor - HOUR)
+            settled = asyncio.Event()
+            plan_calls = 0
+
+            def tracked_plans(now):
+                nonlocal plan_calls
+                plan_calls += 1
+                if plan_calls >= 2:
+                    settled.set()
+                return plans(now)
+
+            task = ScheduledTask(virtual_type, 4 * HOUR, tracked_plans, lambda: None)
+            loop = asyncio.create_task(bridge.scheduled_loop(task))
+            try:
+                await asyncio.wait_for(settled.wait(), 10)
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+            assert len(scheduled(bridge)) == 1
+        finally:
+            bridge.store.close()
+
+    asyncio.run(scenario())
+
+
 def test_run_scheduled_does_not_hide_database_errors_while_recording(tmp_path, monkeypatch):
     async def scenario():
         bridge = make_bridge(tmp_path)
@@ -1272,6 +1560,7 @@ def test_run_scheduled_does_not_hide_database_errors_while_recording(tmp_path, m
                 raise sqlite3.DatabaseError("disk I/O error")
 
             monkeypatch.setattr(bridge.store, "expired_attachments", corrupt)
+            monkeypatch.setattr(service, "due_at_startup", lambda *args: True)
             with pytest.raises(sqlite3.DatabaseError, match="^disk I/O error$"):
                 await bridge.cleanup_loop()
             assert [row["status"] for row in scheduled(bridge)] == ["running", "running"]

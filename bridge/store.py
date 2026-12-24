@@ -927,6 +927,13 @@ class Store:
             self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
 
     # -------------------------------------------------------------- 定时任务 ----
+    def scheduled_task_last_started(self, task_type: str) -> float | None:
+        """该类型最近一次实际执行的开始时间；所有历史状态都是真实尝试，没有历史返回 None。"""
+        row = self.db.execute(
+            "SELECT MAX(started_at) FROM scheduled_tasks WHERE task_type=?", (task_type,)
+        ).fetchone()
+        return row[0] if row else None
+
     def scheduled_task_start(self, task_type: str) -> str:
         """定时任务开始执行：先记 running，结束后由 scheduled_task_finish 写最终状态和详情。"""
         task_id = "st-" + uuid4().hex[:16]

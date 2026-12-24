@@ -72,6 +72,28 @@ def test_run_is_running_until_finished_and_restart_marks_leftover_as_error(tmp_p
     assert json.loads(recovered["detail_json"]) == {"error": SCHEDULED_INTERRUPTED, "interrupted": True}
 
 
+def test_last_started_uses_all_history_statuses_by_type_not_finished_at(store):
+    assert store.scheduled_task_last_started("attachment_cleanup") is None
+    add_run(store, "st-0000000000000011", "attachment_cleanup", BASE, status="completed",
+            finished=BASE + 5000)
+    add_run(store, "st-0000000000000012", "attachment_cleanup", BASE + 10, status="error",
+            finished=BASE + 11)
+    add_run(store, "st-0000000000000013", "other_task", BASE + 9999, status="completed",
+            finished=BASE + 10000)
+    assert store.scheduled_task_last_started("attachment_cleanup") == BASE + 10
+    assert store.scheduled_task_last_started("other_task") == BASE + 9999
+
+    # 执行中遗留记录在启动恢复时改成 error、finished_at 写恢复时刻，但仍按原 started_at 计时。
+    old_started = time.time() - 3600
+    add_run(store, "st-0000000000000014", "recovered_task", old_started, status="running")
+    store.db.commit()
+    store.register([])
+    row = next(item for item in runs(store) if item["task_id"] == "st-0000000000000014")
+    assert row["status"] == "error" and row["started_at"] == old_started
+    assert row["finished_at"] is not None and row["finished_at"] > old_started
+    assert store.scheduled_task_last_started("recovered_task") == old_started
+
+
 def test_run_detail_is_stable_bounded_json():
     assert scheduled_detail(None) is None
     assert scheduled_detail({"b": 1, "a": [1, {"c": None}]}) == '{"a":[1,{"c":null}],"b":1}'
