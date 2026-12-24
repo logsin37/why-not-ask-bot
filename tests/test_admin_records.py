@@ -8,9 +8,10 @@ from bridge.admin_records import Records
 from bridge.domain import InboundMessage
 from bridge.store import Store
 
-REVIEW_KEYS = {"id", "started", "channel", "account_id", "model", "outcome",
+REVIEW_KEYS = {"id", "started", "channel", "account_id", "reviewer_code", "reviewer_name", "outcome",
                "elapsed_ms", "inbox_seq", "reason_code"}
-REVIEW_DETAIL_KEYS = REVIEW_KEYS | {"http_status", "finish_reason", "usage",
+# 模型接入属于技术详情：列表不带，单条详情里有。
+REVIEW_DETAIL_KEYS = REVIEW_KEYS | {"model", "http_status", "finish_reason", "usage",
                                     "request_options", "request_payload", "response", "provider_response"}
 SESSION_KEYS = {"session_id", "channel", "account_id", "chat_type", "chat_id", "chat_name",
                 "task_count", "last_activity"}
@@ -40,7 +41,8 @@ def add_message(store, seq, account_id, received, *, chat_type="single", chat_id
 
 
 def add_review(store, call_id, inbox_seq, *, started, model="model-a", outcome="allow",
-               reason_code=None, request_options=None, response_json=None, usage_json=None):
+               reason_code=None, request_options=None, response_json=None, usage_json=None,
+                reviewer_code=None, reviewer_name=None):
     reason_code = reason_code or {"allow": "safe", "block": "other_policy", "error": None}[outcome]
     request_options = request_options if request_options is not None else {
         "model": model, "response_format": {"type": "json_object"}, "timeout_seconds": 5,
@@ -51,8 +53,8 @@ def add_review(store, call_id, inbox_seq, *, started, model="model-a", outcome="
     store.db.execute("""
         INSERT INTO review_calls(id,inbox_seq,model,prompt_sha256,request_options,started,
                                  elapsed_ms,http_status,finish_reason,usage_json,reason_code,
-                                 response_json,outcome)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                 response_json,outcome,reviewer_code,reviewer_name)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (
         call_id, inbox_seq, model, f"sha-{call_id}",
         json.dumps(request_options) if isinstance(request_options, dict) else request_options,
@@ -60,7 +62,7 @@ def add_review(store, call_id, inbox_seq, *, started, model="model-a", outcome="
         json.dumps(usage_json) if isinstance(usage_json, dict) else usage_json,
         reason_code,
         json.dumps(response_json) if isinstance(response_json, dict) else response_json,
-        outcome,
+        outcome, reviewer_code, reviewer_name,
     ))
 
 
@@ -111,26 +113,30 @@ def all_keys(value):
             yield from all_keys(item)
 
 
-def test_reviews_attribute_accounts_and_latest_review_filters_model(seeded_store):
+def test_reviews_list_the_reviewer_recorded_at_call_start_and_filter_by_it(seeded_store):
     store, path = seeded_store
     add_account(store, "alpha")
     add_account(store, "beta")
     add_message(store, 1, "alpha", 10)
     add_message(store, 2, "beta", 20)
-    add_review(store, 1, 1, started=100, model="model-old")
-    add_review(store, 2, 2, started=200, model="model-new", outcome="block")
-    add_review(store, 3, None, started=300, model="model-old", outcome="error")
+    add_review(store, 1, 1, started=100, model="model-old", reviewer_code="default", reviewer_name="默认审核器")
+    add_review(store, 2, 2, started=200, model="model-new", outcome="block", reviewer_code="strict",
+               reviewer_name="严格审核器")
+    add_review(store, 3, None, started=300, model="model-old", outcome="error")  # 升级前的记录：没有记下审核器
     store.db.commit()
 
     records = Records(path)
     page = records.reviews(1, 10)
     assert page == {
         "items": [
-            {"id": 3, "started": 300.0, "channel": None, "account_id": None, "model": "model-old",
+            {"id": 3, "started": 300.0, "channel": None, "account_id": None, "reviewer_code": None,
+             "reviewer_name": None,
              "outcome": "error", "elapsed_ms": 12, "inbox_seq": None, "reason_code": None},
-            {"id": 2, "started": 200.0, "channel": "wecom", "account_id": "beta", "model": "model-new",
+            {"id": 2, "started": 200.0, "channel": "wecom", "account_id": "beta", "reviewer_code": "strict",
+             "reviewer_name": "严格审核器",
              "outcome": "block", "elapsed_ms": 12, "inbox_seq": 2, "reason_code": "other_policy"},
-            {"id": 1, "started": 100.0, "channel": "wecom", "account_id": "alpha", "model": "model-old",
+            {"id": 1, "started": 100.0, "channel": "wecom", "account_id": "alpha", "reviewer_code": "default",
+             "reviewer_name": "默认审核器",
              "outcome": "allow", "elapsed_ms": 12, "inbox_seq": 1, "reason_code": "safe"},
         ],
         "total": 3,
@@ -142,17 +148,24 @@ def test_reviews_attribute_accounts_and_latest_review_filters_model(seeded_store
     assert [item["id"] for item in records.reviews(1, 10, account_id="alpha")["items"]] == [1]
     assert [item["id"] for item in records.reviews(1, 10, account_id="beta")["items"]] == [2]
     assert [item["id"] for item in records.reviews(1, 10, outcome="error")["items"]] == [3]
-    assert [item["id"] for item in records.reviews(1, 10, model="model-old")["items"]] == [3, 1]
-
-    assert records.latest_review()["id"] == 3
-    assert records.latest_review("model-old")["id"] == 3
-    assert records.latest_review("model-new")["id"] == 2
-    assert records.latest_review("missing") is None
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="default")["items"]] == [1]
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="strict")["items"]] == [2]
+    assert records.reviews(1, 10, reviewer_code="missing")["total"] == 0
+    # 列表不带模型接入，模型只在单条详情里；没有记下审核器的旧记录两项都是空。
+    assert all("model" not in item for item in page["items"])
+    assert records.review(1)["model"] == "model-old" and records.review(1)["reviewer_code"] == "default"
     assert records.review(3)["account_id"] is None
+    assert records.review(3)["reviewer_code"] is None and records.review(3)["reviewer_name"] is None
     assert records.filter_options() == {
         "accounts": [{"id": "alpha", "channel": "wecom"}, {"id": "beta", "channel": "wecom"}],
-        "models": ["model-new", "model-old"],
+        "reviewers": [{"code": "strict", "name": "严格审核器"}, {"code": "default", "name": "默认审核器"}],
     }
+    add_review(store, 4, 2, started=400, model="model-new", reviewer_code="strict", reviewer_name="审核器新名称")
+    store.db.commit()
+    assert records.filter_options()["reviewers"] == [
+        {"code": "strict", "name": "审核器新名称"}, {"code": "default", "name": "默认审核器"},
+    ]
+    assert records.review(2)["reviewer_name"] == "严格审核器"
 
 
 def test_reviews_timestamp_ties_page_stably_and_filters_use_parameters(seeded_store):
@@ -161,11 +174,11 @@ def test_reviews_timestamp_ties_page_stably_and_filters_use_parameters(seeded_st
     add_account(store, "beta")
     add_message(store, 1, "alpha", 10)
     add_message(store, 2, "beta", 20)
-    add_review(store, 1, 1, started=1000, model="model-a", outcome="allow")
-    add_review(store, 2, 2, started=1000, model="model-b", outcome="block")
-    add_review(store, 3, None, started=1000, model="model-a", outcome="error")
-    add_review(store, 4, 1, started=1000, model="model-b", outcome="block")
-    add_review(store, 5, 2, started=1000, model="model-a", outcome="allow")
+    add_review(store, 1, 1, started=1000, model="model-a", outcome="allow", reviewer_code="default")
+    add_review(store, 2, 2, started=1000, model="model-b", outcome="block", reviewer_code="strict")
+    add_review(store, 3, None, started=1000, model="model-a", outcome="error", reviewer_code="default")
+    add_review(store, 4, 1, started=1000, model="model-b", outcome="block", reviewer_code="strict")
+    add_review(store, 5, 2, started=1000, model="model-a", outcome="allow", reviewer_code="default")
     store.db.commit()
 
     records = Records(path)
@@ -174,12 +187,14 @@ def test_reviews_timestamp_ties_page_stably_and_filters_use_parameters(seeded_st
     assert [item["id"] for item in records.reviews(3, 2)["items"]] == [1]
     assert records.reviews(4, 2) == {"items": [], "total": 5, "page": 4, "page_size": 2}
     assert [item["id"] for item in records.reviews(1, 10, outcome="allow")["items"]] == [5, 1]
-    assert [item["id"] for item in records.reviews(1, 10, model="model-a")["items"]] == [5, 3, 1]
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="default")["items"]] == [5, 3, 1]
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="strict")["items"]] == [4, 2]
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="strict", outcome="allow")["items"]] == []
     assert [item["id"] for item in records.reviews(1, 10, account_id="alpha")["items"]] == [4, 1]
     assert [item["id"] for item in records.reviews(1, 10, channel="wecom")["items"]] == [5, 4, 2, 1]
 
     for filters in (
-        {"model": "model-a' OR 1=1 --"},
+        {"reviewer_code": "default' OR 1=1 --"},
         {"account_id": "alpha' OR 1=1 --"},
         {"channel": "wecom' OR 1=1 --"},
         {"outcome": "allow' OR 1=1 --"},
@@ -267,8 +282,6 @@ def test_missing_database_returns_empty_views_without_creating_files(tmp_path):
 
     assert records.reviews(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
     assert records.review(1) is None
-    assert records.latest_review() is None
-    assert records.latest_review("model-a") is None
     assert records.sessions(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
     assert records.inbound(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
     assert records.session("missing", 1, 10) is None
@@ -445,7 +458,8 @@ def test_overview_counts_seven_local_days_and_lists_review_errors(seeded_store):
     add_review(store, 1, None, started=week_start - 1, outcome="error")
     add_review(store, 2, None, started=week_start, outcome="block")
     add_review(store, 3, None, started=midnight - 1, outcome="allow")
-    add_review(store, 4, None, started=midnight, outcome="error", reason_code="timeout")
+    add_review(store, 4, None, started=midnight, outcome="error", reason_code="timeout",
+               reviewer_code="strict", reviewer_name="严格审核器")
     store.db.commit()
 
     overview = Records(path).overview()
@@ -454,6 +468,41 @@ def test_overview_counts_seven_local_days_and_lists_review_errors(seeded_store):
                                     "allow": 0, "block": 1, "error": 0}
     assert overview["trend"][-2]["allow"] == 1
     assert [row["id"] for row in overview["recent_errors"]] == [4, 1]
+    # 最近错误里的每条审核也带审核器；升级前的记录没有记下，保持为空。
+    assert (overview["recent_errors"][0]["reviewer_code"], overview["recent_errors"][0]["reviewer_name"]) == (
+        "strict", "严格审核器")
+    assert overview["recent_errors"][1]["reviewer_code"] is None
+    assert overview["recent_errors"][1]["reviewer_name"] is None
+
+
+def test_reviews_written_before_the_reviewer_columns_read_empty_and_new_calls_record_the_reviewer(seeded_store):
+    store, path = seeded_store
+    add_account(store, "alpha")
+    add_message(store, 1, "alpha", 10)
+    add_review(store, 1, 1, started=100)
+    store.db.commit()
+    with store.db:  # 加上审核器两列之前写入的状态库
+        store.db.execute("ALTER TABLE review_calls DROP COLUMN reviewer_name")
+        store.db.execute("ALTER TABLE review_calls DROP COLUMN reviewer_code")
+
+    # 管理台可能先于桥接进程打开旧库：没有记下审核器的记录两项读作空，不按当前配置补一个上去。
+    records = Records(path)
+    assert [(item["id"], item["reviewer_code"], item["reviewer_name"]) for item in records.reviews(1, 10)["items"]] == [
+        (1, None, None)]
+    assert records.review(1)["reviewer_code"] is None and records.review(1)["model"] == "model-a"
+    assert records.filter_options()["reviewers"] == []
+    assert records.reviews(1, 10, reviewer_code="default")["total"] == 0
+
+    # 桥接进程随后打开同一个库：补上两列，旧记录保持为空，之后开始的审核写下当时用的审核器。
+    store.close()
+    reopened = Store(path)
+    reopened.begin_review(1, "model-b", "sha-2", {}, payload={}, reviewer_code="strict", reviewer_name="严格审核器")
+    records = Records(path)
+    assert [(item["id"], item["reviewer_code"], item["reviewer_name"]) for item in records.reviews(1, 10)["items"]] == [
+        (2, "strict", "严格审核器"), (1, None, None)]
+    assert records.filter_options()["reviewers"] == [{"code": "strict", "name": "严格审核器"}]
+    assert [item["id"] for item in records.reviews(1, 10, reviewer_code="strict")["items"]] == [2]
+    reopened.close()
 
 
 def test_corrupt_database_raises_sqlite_error(tmp_path):
@@ -464,7 +513,7 @@ def test_corrupt_database_raises_sqlite_error(tmp_path):
     with pytest.raises(sqlite3.DatabaseError):
         records.reviews(1, 10)
     with pytest.raises(sqlite3.DatabaseError):
-        records.latest_review("model-a")
+        records.filter_options()
     path.unlink()
     sqlite3.connect(path).close()
     with pytest.raises(sqlite3.DatabaseError, match="基础表"):
@@ -511,8 +560,7 @@ def test_old_database_without_review_calls_returns_empty_review_views(seeded_sto
     records = Records(path)
     assert records.reviews(1, 10) == {"items": [], "total": 0, "page": 1, "page_size": 10}
     assert records.review(1) is None
-    assert records.latest_review() is None
-    assert records.latest_review("model-a") is None
+    assert records.filter_options() == {"accounts": [], "reviewers": []}
     assert records.overview()["recent_errors"] == []
     assert records.overview()["today"] == {"allow": 0, "block": 0, "error": 0}
 

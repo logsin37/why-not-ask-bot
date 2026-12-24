@@ -26,12 +26,12 @@ function SettingsView({ data }: { data: SystemSettings }) {
         <Alert
           type="warning"
           showIcon
-          message="尚未检测到配置文件"
-          description="请先在工作站的 config/accounts.yaml 中完成配置，再启动桥接。"
+          message="尚未检测到启动配置"
+          description="请先创建 config/settings.yaml，填写启动项和 encryption_key，再启动管理台。"
         />
       )}
       <Paragraph type="secondary">
-        以下内容由后台从本机配置文件读取，密钥只显示是否已配置。修改配置请编辑 accounts.yaml，校验后重启桥接。
+        以下内容来自本机启动配置。管理端密码和 encryption_key 不会返回；模型、提示词、审核、账号、资源和角色请在对应管理页面维护。启动项修改后须重启管理服务。
       </Paragraph>
       {paths && (
         <Card size="small" title="运行目录">
@@ -69,7 +69,7 @@ export function SettingsPage() {
     <>
       <PageHeader
         title="系统设置"
-        description="本机配置的只读视图，按配置分组展示。"
+        description="启动配置 settings.yaml 的只读视图，按配置分组展示。"
         extra={<RefreshButton loading={state.loading} onClick={state.reload} />}
       />
       {state.error && <LoadError error={state.error} onRetry={state.reload} />}

@@ -14,13 +14,14 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import admin
-from bridge.config import AdminConfig, Config
+from bridge.config import Config
 from bridge.domain import Account, InboundMessage
 from bridge.review import ReviewDecision
 from bridge.service import Bridge
 from bridge.store import Store
 from bridge.admin_records import Records
 from bridge.wecom import WeCom, _Session
+import support
 
 
 IMAGE_SOURCE = {
@@ -1054,6 +1055,7 @@ def test_im_users_schema_contract_and_legacy_database_does_not_fabricate_users(t
 def test_admin_im_users_endpoint_auth_pagination_filters_and_read_only(tmp_path):
     home = tmp_path.resolve()
     manager = admin.Manager(home)
+    manager.settings = support.settings_for(home)
     state = home / "state"
     state.mkdir(mode=0o700)
     store = Store(state / "bridge.sqlite")
@@ -1077,14 +1079,6 @@ def test_admin_im_users_endpoint_auth_pagination_filters_and_read_only(tmp_path)
     finally:
         store.close()
 
-    manager.path.write_text(json.dumps({
-        "accounts": [
-            {"id": "wecom-a", "bot_id": "bot-a", "secret": "fixture-secret",
-             "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}},
-            {"id": "wecom-b", "bot_id": "bot-b", "secret": "fixture-secret",
-             "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}},
-        ],
-    }), encoding="utf-8")
     token = {"Authorization": "Bearer im-users-token"}
     expected_fields = {
         "channel", "account_id", "sender_id", "name", "alias", "departments",
@@ -1092,7 +1086,7 @@ def test_admin_im_users_endpoint_auth_pagination_filters_and_read_only(tmp_path)
     }
 
     async def scenario():
-        app = admin.application(manager, "im-users-token", AdminConfig())
+        app = admin.application(manager, "im-users-token", manager.settings)
         async with TestClient(TestServer(app)) as browser:
             for headers in ({}, {"Authorization": "Bearer wrong-token"},
                             {**token, "Host": "other.example.test"}):

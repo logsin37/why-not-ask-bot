@@ -1,5 +1,6 @@
 import asyncio
 
+import support
 from bridge import main
 from bridge.domain import Account, InboundMessage
 
@@ -45,42 +46,28 @@ def test_discovery_reports_only_id_probe_and_closes_connection(monkeypatch, caps
     assert "fake-bot-secret" not in output
 
 
-def test_discovery_cli_needs_only_selected_bot_secret_and_leaves_no_database(tmp_path, monkeypatch):
-    config = tmp_path / "accounts.yaml"
-    root = tmp_path / "data"
-    config.write_text(
-        f'data_root: "{root}"\n'
-        'classifier:\n'
-        '  base_url: "http://incomplete.example/v1"\n'
-        'opencode:\n'
-        '  default_model: "incomplete"\n'
-        'accounts:\n'
-        '  - id: "demo"\n'
-        '    bot_id: "bot"\n'
-        '    secret_env: "BOT_SECRET"\n'
-        '    enabled: false\n'
-        '    access:\n'
-        '      roles:\n'
-        '        chat:\n'
-        '          resources: []\n'
-        '      default_role: "chat"\n',
-        encoding="utf-8",
-    )
+def test_discovery_cli_needs_only_the_selected_bot_and_starts_no_bridge(tmp_path, monkeypatch):
+    home = tmp_path / "app"
+    settings = support.settings_for(home)
+    repository = main.Repository.open(main.state_directory(settings.home) / "bridge.sqlite",
+                                      main.Vault(support.TEST_KEY), root=settings.root, app_home=settings.home)
+    try:
+        support.seed(repository, code="demo", bot_id="bot", secret="fake-bot-secret", enabled=False)
+    finally:
+        repository.close()
     calls = []
 
     async def discover(account, secret):
         calls.append((account.id, secret))
 
     def unexpected(*args, **kwargs):
-        raise AssertionError("识别模式不应创建任务库、分类器或 OpenCode 客户端")
+        raise AssertionError("识别模式不应启动桥接任务循环、审核器或 OpenCode 客户端")
 
-    monkeypatch.setattr("sys.argv", ["bridge", "--home", str(tmp_path / "app"), "--config", str(config), "--discover", "demo"])
+    monkeypatch.setattr("sys.argv", ["bridge", "--home", str(home), "--discover", "demo"])
     monkeypatch.setattr(main.os, "umask", lambda mask: None)
-    monkeypatch.setenv("BOT_SECRET", "fake-bot-secret")
     monkeypatch.setattr(main, "discover", discover)
     monkeypatch.setattr(main, "Store", unexpected)
     monkeypatch.setattr(main, "Reviewer", unexpected)
     monkeypatch.setattr(main, "OpenCode", unexpected)
     assert main.main() == 0
     assert calls == [("demo", "fake-bot-secret")]
-    assert not list(tmp_path.rglob("*.sqlite"))

@@ -1,5 +1,5 @@
 import { own } from './format';
-import type { AttachmentStatus, Connection, Outcome, PreviewKind, QueueBlockerKind, QueueReason, ScheduledTaskStatus } from './types';
+import type { AttachmentStatus, Connection, Outcome, PathConcurrency, PreviewKind, PromptScene, QueueBlockerKind, QueueReason, ScheduledTaskStatus } from './types';
 
 export interface TagSpec {
   text: string;
@@ -206,15 +206,34 @@ export const RESOURCE_KIND_LABELS: Record<string, string> = {
   mcp: 'MCP',
 };
 
+/** 可写路径的调度方式；只读路径一律可并发，与 concurrency 无关。 */
+export const PATH_CONCURRENCY_LABELS: Record<PathConcurrency, string> = {
+  exclusive: '独占写入',
+  parallel: '允许并发',
+};
+
+/** `名称（代码）`; only the code when the name is missing or the same. */
+export function titledCode(code: string, name?: string | null): string {
+  return name && name !== code ? `${name}（${code}）` : code;
+}
+
+/** 提示词所属的场景：意图审核器使用 `intent_review`，Bot 的回复风格使用 `reply_style`。 */
+export const PROMPT_SCENES: Record<PromptScene, TagSpec> = {
+  intent_review: { text: '意图审核', color: 'purple' },
+  reply_style: { text: '回复风格', color: 'geekblue' },
+};
+
+/** Scenes to choose from when creating a prompt; a prompt keeps the scene it was created with. */
+export const PROMPT_SCENE_OPTIONS = Object.entries(PROMPT_SCENES).map(([value, scene]) => ({ value, label: scene.text }));
+
 export const FIELD_LABELS: Record<string, string> = {
-  // bots / accounts
+  // bots / accounts（snake_case 为 bots 接口字段）
   id: 'ID',
   channel: '渠道',
   bot_id: 'BotID',
   enabled: '启用',
   connection: '连接状态',
   has_secret: 'Bot Secret',
-  default_reply_style_markdown_path: '回复风格文件',
   external_tenant: '企业备注',
   mention_prefix: '群聊显示名前缀',
   task_delegates: '任务代管人',
@@ -222,6 +241,20 @@ export const FIELD_LABELS: Record<string, string> = {
   group_names: '群聊显示名',
   secret_env: 'Secret 环境变量',
   access: '权限（RBAC）',
+  // accounts（配置仓储的 camelCase 字段，与上面的 snake_case 同义）
+  botId: 'BotID',
+  hasSecret: 'Bot Secret',
+  externalTenant: '企业备注',
+  mentionPrefix: '群聊显示名前缀',
+  defaultReviewerCode: '默认审核器',
+  replyStylePromptCode: '回复风格提示词',
+  taskDelegates: '任务代管人',
+  userNames: '发言人显示名',
+  groupNames: '群聊显示名',
+  wecomIdentity: '企微身份 CLI',
+  hasHistory: '任务或会话历史',
+  createdAt: '创建时间',
+  updatedAt: '更新时间',
   // RBAC
   resources: '资源',
   roles: '角色',
@@ -238,18 +271,10 @@ export const FIELD_LABELS: Record<string, string> = {
   pattern: '匹配规则',
   skill: 'Skill ID',
   workdir: '工作目录',
-  // reviewers
+  // OpenCode / admin / runtime
   name: '名称',
   model: '模型',
-  base_url: '接口地址',
-  has_key: 'API Key',
-  last_call: '同模型最近审核',
   timeout: '超时（秒）',
-  key_env: '密钥环境变量',
-  custom_prompt: '自定义提示词',
-  api_key: 'API Key',
-  prompt: '审核提示词',
-  // OpenCode / admin / runtime
   cli: 'OpenCode 命令',
   default_model: '执行模型',
   complex_model: '旧复杂度模型',
@@ -272,6 +297,7 @@ export const FIELD_LABELS: Record<string, string> = {
   // reviews
   started: '开始时间',
   account_id: 'Bot',
+  reviewer_code: '审核器',
   outcome: '结果',
   reason_code: '原因',
   elapsed_ms: '耗时',

@@ -68,6 +68,61 @@ export function useRequest<T>(
   return useMemo(() => ({ data: state.data, error: state.error, loading: state.loading, reload }), [state, reload]);
 }
 
+/** Outcome of one write: the task's own result, or the error that stopped it. */
+export type MutationResult<T> = { ok: true; value: T } | { ok: false; error: Error };
+
+export interface Mutation<TArgs extends unknown[], TResult> {
+  running: boolean;
+  /** Last failure; it stays visible until `reset()` or the next run. */
+  error: Error | undefined;
+  /** Runs the task and reports the outcome; a call while one is in flight fails with that reason. */
+  run: (...args: TArgs) => Promise<MutationResult<TResult>>;
+  reset: () => void;
+}
+
+const SKIPPED: MutationResult<never> = { ok: false, error: new Error('上一次操作还在进行，请稍候再试。') };
+
+/**
+ * One write request at a time. Unlike `useRequest` a write is never aborted or repeated: the
+ * caller decides what a failure means, and the result is dropped only if the component is gone.
+ */
+export function useMutation<TArgs extends unknown[], TResult = void>(task: (...args: TArgs) => Promise<TResult>): Mutation<TArgs, TResult> {
+  const latest = useRef(task);
+  useEffect(() => {
+    latest.current = task;
+  });
+
+  const [state, setState] = useState<{ running: boolean; error?: Error }>({ running: false });
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const run = useCallback(async (...args: TArgs): Promise<MutationResult<TResult>> => {
+    if (inFlight.current) return SKIPPED;
+    inFlight.current = true;
+    setState({ running: true });
+    try {
+      const value = await latest.current(...args);
+      if (mounted.current) setState({ running: false });
+      return { ok: true, value };
+    } catch (error) {
+      const failure: MutationResult<TResult> = { ok: false, error: toError(error) };
+      if (mounted.current) setState({ running: false, error: failure.error });
+      return failure;
+    } finally {
+      inFlight.current = false;
+    }
+  }, []);
+
+  const reset = useCallback(() => setState({ running: false }), []);
+  return useMemo(() => ({ running: state.running, error: state.error, run, reset }), [state, run, reset]);
+}
+
 export interface DrawerSelection<T> {
   isOpen: boolean;
   /** Last opened item; it stays while the drawer animates closed. */

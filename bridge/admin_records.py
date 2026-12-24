@@ -10,8 +10,9 @@ from . import admin_attachments, admin_queue
 from .inbound_records import INBOUND_SELECT, InboundFlow
 from .service import session_workspace
 
-REVIEW_FIELDS = ("id", "started", "channel", "account_id", "model", "outcome",
+REVIEW_FIELDS = ("id", "started", "channel", "account_id", "reviewer_code", "reviewer_name", "outcome",
                  "elapsed_ms", "inbox_seq", "reason_code")
+# 模型接入属于技术详情，只在单条记录里给出；列表按审核器展示。
 SESSION_FIELDS = ("session_id", "channel", "account_id", "chat_type", "chat_id",
                   "task_count", "last_activity")
 REVIEW_OUTCOMES = ("allow", "block", "error")
@@ -21,15 +22,6 @@ MAX_PAGE_SIZE = 100
 # 定时任务执行记录的列表字段；详情（detail_json 解码后的 detail）只在单条接口里给出。
 SCHEDULED_TASK_FIELDS = ("id", "task_id", "task_type", "started_at", "finished_at", "status")
 
-REVIEW_SELECT = """
-    SELECT r.id, r.started, a.channel AS channel, i.account_id AS account_id,
-           r.model, r.outcome, r.elapsed_ms, r.inbox_seq, r.reason_code,
-           r.http_status, r.finish_reason, r.usage_json, r.request_options,
-           r.response_json
-    FROM review_calls r
-    LEFT JOIN inbox i ON i.seq = r.inbox_seq
-    LEFT JOIN accounts a ON a.id = i.account_id
-"""
 REVIEW_FROM = """
     FROM review_calls r
     LEFT JOIN inbox i ON i.seq = r.inbox_seq
@@ -183,13 +175,38 @@ class Records:
         names = {row["name"] for row in connection.execute("PRAGMA table_info(attachments)")}
         return {"id", "task_id", "name", "path", "registered_at", "mime", "status", "detail", "media", "size"} <= names
 
-    def _review_where(self, channel, account_id, outcome, model):
+    def _review_select(self, connection):
+        """审核器 code/name 两列是后来加的：管理台可能先于桥接进程打开旧库，缺列时读作空。
+
+        没有记下审核器的旧记录保持为空，不按当前配置补一个审核器上去。
+        """
+        reviewers = ("r.reviewer_code, r.reviewer_name" if self._has_reviewers(connection)
+                     else "NULL AS reviewer_code, NULL AS reviewer_name")
+        return f"""
+            SELECT r.id, r.started, a.channel AS channel, i.account_id AS account_id,
+                   r.model, r.outcome, r.elapsed_ms, r.inbox_seq, r.reason_code,
+                   r.http_status, r.finish_reason, r.usage_json, r.request_options,
+                   r.response_json, {reviewers}
+            {REVIEW_FROM}
+        """
+
+    @staticmethod
+    def _has_reviewers(connection):
+        names = {row[1] for row in connection.execute("PRAGMA table_info(review_calls)")}
+        return {"reviewer_code", "reviewer_name"} <= names
+
+    def _review_where(self, connection, channel, account_id, outcome, reviewer_code):
         clauses, args = [], []
-        for column, value in (("a.channel", channel), ("i.account_id", account_id),
-                              ("r.outcome", outcome), ("r.model", model)):
+        for column, value in (("a.channel", channel), ("i.account_id", account_id), ("r.outcome", outcome)):
             if value is not None:
                 clauses.append(f"{column} = ?")
                 args.append(value)
+        if reviewer_code is not None:
+            if self._has_reviewers(connection):
+                clauses.append("r.reviewer_code = ?")
+                args.append(reviewer_code)
+            else:
+                clauses.append("0")  # 旧库没有记下审核器：按审核器筛选不会命中任何记录
         return (" WHERE " + " AND ".join(clauses) if clauses else ""), args
 
     def _session_where(self, channel, account_id, chat_type):
@@ -257,15 +274,15 @@ class Records:
             deliveries[row["task_id"]].append({"kind": row["kind"], "status": row["status"]})
         return deliveries
 
-    def reviews(self, page, page_size, *, channel=None, account_id=None, outcome=None, model=None):
+    def reviews(self, page, page_size, *, channel=None, account_id=None, outcome=None, reviewer_code=None):
         page, page_size, offset = _bounds(page, page_size)
         with self._read() as connection:
             if connection is None or not self._has_table(connection, "review_calls"):
                 return _page([], 0, page, page_size)
-            where, args = self._review_where(channel, account_id, outcome, model)
+            where, args = self._review_where(connection, channel, account_id, outcome, reviewer_code)
             total = connection.execute("SELECT COUNT(*)" + REVIEW_FROM + where, args).fetchone()[0]
             rows = connection.execute(
-                REVIEW_SELECT + where + " ORDER BY r.started DESC, r.id DESC LIMIT ? OFFSET ?",
+                self._review_select(connection) + where + " ORDER BY r.started DESC, r.id DESC LIMIT ? OFFSET ?",
                 (*args, page_size, offset),
             ).fetchall()
         return _page([self._review_row(row) for row in rows], total, page, page_size)
@@ -274,7 +291,7 @@ class Records:
         with self._read() as connection:
             if connection is None or not self._has_table(connection, "review_calls"):
                 return None
-            row = connection.execute(REVIEW_SELECT + " WHERE r.id = ?", (review_id,)).fetchone()
+            row = connection.execute(self._review_select(connection) + " WHERE r.id = ?", (review_id,)).fetchone()
             payloads = None
             if row is not None and self._has_table(connection, "review_payloads"):
                 payloads = connection.execute(
@@ -284,6 +301,7 @@ class Records:
             return None
         detail = self._review_row(row)
         detail.update({
+            "model": row["model"],
             "http_status": row["http_status"],
             "finish_reason": row["finish_reason"],
             "usage": _usage(row["usage_json"]),
@@ -294,25 +312,22 @@ class Records:
         })
         return detail
 
-    def latest_review(self, model: str | None = None):
-        where, args = self._review_where(None, None, None, model)
-        with self._read() as connection:
-            if connection is None or not self._has_table(connection, "review_calls"):
-                return None
-            row = connection.execute(
-                REVIEW_SELECT + where + " ORDER BY r.started DESC, r.id DESC LIMIT 1", args
-            ).fetchone()
-        return self._review_row(row) if row is not None else None
-
     def filter_options(self):
         with self._read() as connection:
             if connection is None:
-                return {"accounts": [], "models": []}
+                return {"accounts": [], "reviewers": []}
             accounts = connection.execute("SELECT id, channel FROM accounts ORDER BY channel, id").fetchall()
-            models = []
-            if self._has_table(connection, "review_calls"):
-                models = connection.execute("SELECT DISTINCT model FROM review_calls ORDER BY model").fetchall()
-            return {"accounts": [dict(row) for row in accounts], "models": [row["model"] for row in models]}
+            reviewers = []
+            if self._has_table(connection, "review_calls") and self._has_reviewers(connection):
+                # 筛选按 code，每个 code 只列一次，名称取该审核器最近一次记录中的快照。
+                reviewers = [{"code": row["reviewer_code"], "name": row["reviewer_name"]} for row in connection.execute("""
+                    SELECT reviewer_code, reviewer_name FROM (
+                        SELECT reviewer_code, reviewer_name, started, id,
+                               ROW_NUMBER() OVER (PARTITION BY reviewer_code ORDER BY started DESC, id DESC) AS position
+                        FROM review_calls WHERE reviewer_code IS NOT NULL
+                    ) WHERE position=1 ORDER BY started DESC, id DESC
+                """)]
+            return {"accounts": [dict(row) for row in accounts], "reviewers": reviewers}
 
     def overview(self):
         today = datetime.now().astimezone().date()
@@ -336,7 +351,7 @@ class Records:
                 if day in counts:
                     counts[day][row["outcome"]] += row["total"]
             recent = connection.execute(
-                REVIEW_SELECT + " WHERE r.outcome = 'error' ORDER BY r.started DESC, r.id DESC LIMIT ?",
+                self._review_select(connection) + " WHERE r.outcome = 'error' ORDER BY r.started DESC, r.id DESC LIMIT ?",
                 (RECENT_ERRORS,),
             ).fetchall()
         return {

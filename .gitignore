@@ -4,6 +4,7 @@
 /config/accounts.toml
 /config/accounts.yaml
 /config/accounts.yml
+/config/settings.yaml
 /build/
 /dist/
 /bridge/web/dist/

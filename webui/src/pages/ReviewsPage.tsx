@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { api } from '../api';
 import { LoadError, PageHeader, RecordLink, RefreshButton } from '../components/layout';
 import { useReviewDrawer } from '../components/ReviewDrawer';
-import { OutcomeTag } from '../components/Tags';
+import { OutcomeTag, ReviewerCell } from '../components/Tags';
 import { formatDateTime, formatDuration } from '../format';
 import { pageCount, readFilter, useRequest } from '../hooks';
 import { OUTCOME_OPTIONS, channelLabel, reasonLabel } from '../labels';
@@ -26,7 +26,13 @@ const COLUMNS = (open: (id: number) => void): Columns<ReviewRow> => [
   { title: '开始时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
   { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string | null) => value || '—' },
-  { title: '模型', dataIndex: 'model', ellipsis: true, render: (value: string) => value || '—' },
+  // Who reviewed, as stored with the record; the model is only in the request detail.
+  {
+    title: '审核器',
+    dataIndex: 'reviewer_code',
+    ellipsis: true,
+    render: (_: unknown, row: ReviewRow) => <ReviewerCell code={row.reviewer_code} name={row.reviewer_name} />,
+  },
   { title: '结果', dataIndex: 'outcome', render: (value: string) => <OutcomeTag outcome={value} /> },
   { title: '原因', dataIndex: 'reason_code', render: (value: string | null) => reasonLabel(value) },
   { title: '耗时', dataIndex: 'elapsed_ms', align: 'end', render: (value: number | null) => formatDuration(value) },
@@ -38,17 +44,17 @@ const COLUMNS = (open: (id: number) => void): Columns<ReviewRow> => [
   },
 ];
 
-const resetFilters = { channel: undefined, account_id: undefined, outcome: undefined, model: undefined, page: undefined };
+const resetFilters = { channel: undefined, account_id: undefined, outcome: undefined, reviewer_code: undefined, page: undefined };
 
 export function ReviewsPage() {
   const { params, setParams, page, pageSize, onPageChange } = usePaging();
   const channel = readFilter(params, 'channel');
   const accountId = readFilter(params, 'account_id');
   const outcome = readFilter(params, 'outcome');
-  const model = readFilter(params, 'model');
+  const reviewerCode = readFilter(params, 'reviewer_code');
   const state = useRequest(
-    (signal) => api.reviews({ page, page_size: pageSize, channel, account_id: accountId, outcome, model }, { signal }),
-    [page, pageSize, channel, accountId, outcome, model],
+    (signal) => api.reviews({ page, page_size: pageSize, channel, account_id: accountId, outcome, reviewer_code: reviewerCode }, { signal }),
+    [page, pageSize, channel, accountId, outcome, reviewerCode],
   );
   const filters = useRecordFilters();
   const openReview = useReviewDrawer();
@@ -68,7 +74,7 @@ export function ReviewsPage() {
     <>
       <PageHeader
         title="审核记录"
-        description="每一次安全审核调用的结果、原因与耗时，点击 ID 查看请求与响应详情。"
+        description="每一次安全审核的审核器、结果、原因与耗时，点击 ID 查看请求与响应详情。"
         extra={<RefreshButton loading={state.loading} onClick={state.reload} />}
       />
       <Flex wrap gap="small" align="center" style={{ marginBottom: 16 }}>
@@ -107,19 +113,19 @@ export function ReviewsPage() {
           onChange={(value: string | undefined) => setParams({ outcome: value, page: undefined })}
         />
         <Select
-          aria-label="模型"
-          prefix="模型"
+          aria-label="审核器"
+          prefix="审核器"
           allowClear
           showSearch
           optionFilterProp="label"
           placeholder="全部"
-          style={{ ...selectStyle, width: 270 }}
+          style={{ ...selectStyle, width: 250 }}
           loading={filters.loading}
-          options={filters.modelOptions}
-          value={model}
-          onChange={(value: string | undefined) => setParams({ model: value, page: undefined })}
+          options={filters.reviewerOptions}
+          value={reviewerCode}
+          onChange={(value: string | undefined) => setParams({ reviewer_code: value, page: undefined })}
         />
-        <Button disabled={!channel && !accountId && !outcome && !model} onClick={() => setParams(resetFilters)}>
+        <Button disabled={!channel && !accountId && !outcome && !reviewerCode} onClick={() => setParams(resetFilters)}>
           重置
         </Button>
       </Flex>

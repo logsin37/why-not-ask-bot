@@ -1,4 +1,4 @@
-import { Tag, Tooltip } from 'antd';
+import { Tag, Tooltip, Typography } from 'antd';
 import { own } from '../format';
 import {
   CONNECTION_TAGS,
@@ -10,9 +10,12 @@ import {
   TASK_STATE_TAGS,
   channelLabel,
   chatTypeLabel,
+  titledCode,
   type TagSpec,
 } from '../labels';
 import type { Connection, Outcome } from '../types';
+
+const { Text } = Typography;
 
 function SpecTag({ spec, fallback }: { spec: TagSpec | undefined; fallback: string }) {
   const value: TagSpec = spec ?? { text: fallback, color: 'default' };
@@ -62,4 +65,13 @@ export function ConfiguredTag({ ok }: { ok: boolean }) {
 
 export function ChatTypeTag({ chatType }: { chatType: string }) {
   return <Tag color={chatType === 'group' ? 'blue' : undefined}>{chatTypeLabel(chatType)}</Tag>;
+}
+
+/**
+ * The reviewer a review record was made with: the name and code stored with the record. Records from
+ * before reviewers were configurable carry none; they read as not recorded and are never matched
+ * against the reviewers configured now.
+ */
+export function ReviewerCell({ code, name }: { code: string | null | undefined; name?: string | null }) {
+  return code ? <Text>{titledCode(code, name)}</Text> : <Text type="secondary">未记录</Text>;
 }

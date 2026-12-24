@@ -8,7 +8,7 @@ import type { Outcome, ReviewRow } from '../types';
 import { detailPlaceholder } from './DetailDrawer';
 import { ConfigObject, TextBlock, type FieldRenderer } from './ConfigView';
 import { JsonBlock } from './JsonView';
-import { OutcomeTag } from './Tags';
+import { OutcomeTag, ReviewerCell } from './Tags';
 
 const { Text } = Typography;
 
@@ -17,7 +17,7 @@ type OpenReview = (id: number | string) => void;
 const ReviewDrawerContext = createContext<OpenReview>(() => undefined);
 
 /**
- * One review drawer for the whole app (review list, dashboard errors, reviewer detail).
+ * One review drawer for the whole app (review list and dashboard errors).
  * The id is kept while closing so the content does not flash during the animation.
  */
 export function ReviewDrawerProvider({ children }: { children: ReactNode }) {
@@ -84,8 +84,8 @@ const REQUEST_RENDERERS: Record<string, FieldRenderer> = {
   timeout_seconds: timeoutText,
 };
 
-/** Scalar part of a review row; shared by the review detail and the reviewer's "latest call". */
-export function ReviewSummary({ row }: { row: ReviewRow }) {
+/** Scalar part of a review row. The model is left out: it only shows in the request section of the detail. */
+function ReviewSummary({ row }: { row: ReviewRow }) {
   return (
     <ConfigObject
       emptyText="—"
@@ -94,13 +94,14 @@ export function ReviewSummary({ row }: { row: ReviewRow }) {
         started: row.started,
         channel: row.channel,
         account_id: row.account_id,
-        model: row.model,
+        reviewer_code: row.reviewer_code,
         outcome: row.outcome,
         reason_code: row.reason_code,
         elapsed_ms: row.elapsed_ms,
         inbox_seq: row.inbox_seq,
       }}
-      renderers={SUMMARY_RENDERERS}
+      // The reviewer's name is stored next to its code on the row, so this renderer reads the whole row.
+      renderers={{ ...SUMMARY_RENDERERS, reviewer_code: () => <ReviewerCell code={row.reviewer_code} name={row.reviewer_name} /> }}
     />
   );
 }
@@ -158,6 +159,10 @@ function ReviewDetailBody({ id }: { id: number | string }) {
       </AuditSection>
 
       <AuditSection title="请求">
+        {/* The only place the model is shown: it is a detail of the technical call, not of who reviewed. */}
+        <AuditField title="调用模型">
+          <Text>{detail.model || '—'}</Text>
+        </AuditField>
         <AuditField title="请求参数">
           {isPlainObject(request_options) && hasContent(request_options) ? (
             <ConfigObject value={request_options} renderers={REQUEST_RENDERERS} emptyText="—" />

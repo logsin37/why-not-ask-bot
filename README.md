@@ -8,17 +8,19 @@
 
 - 支持企微私聊和群聊、文本和图片、多个 Bot，以及向原会话回传文件。
 - 在交给 OpenCode 执行前审核请求，按角色发放工具、Skill 和文件资源权限；可以启用企微人员登记。
+- Bot、模型、提示词、意图审核、资源、角色和会话授权都在管理台维护：模型、提示词与意图审核配置改动即生效，角色与会话授权即时生效，Bots 修改后须重启桥接。Bot Secret 与模型 API key 加密存储，不出现在配置文件里。
 - 同一会话按顺序处理；不同会话可并行，写入独占路径或使用相撞的 Shell 工作目录时排队。
-- 在管理台查看入站流程、审核记录、会话、任务队列及排队原因、企微用户和附件；「系统管理」下有本机配置的只读视图（系统设置）和定时任务执行记录（目前只有附件清理：桥接启动后及每天 00:00 各执行一次）。
+- 在管理台查看入站流程、审核记录、会话、任务队列及排队原因、企微用户和附件；「系统管理」下有「配置指引」（人类操作与 AI 协助两个页签）和定时任务执行记录（目前只有附件清理：桥接启动后及每天 00:00 各执行一次）。
 
 ## 快速安装
 
-准备 Python 3.11 或更新版本、已配置模型的 OpenCode V2、支持长连接的企业微信智能机器人，以及 OpenAI 兼容的审核接口。
+准备 Python 3.11 或更新版本、已配置模型的 OpenCode V2，以及支持长连接的企业微信智能机器人。模型集成、提示词与意图审核都在管理台配置。
 
-1. 解压 `why-not-ask-bot-v0.5.1.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
-2. 创建仅自己能访问的 `~/.wnab/config/`（Linux / macOS：`install -d -m 700 ~/.wnab ~/.wnab/config`）。将 [`config/accounts.example.yaml`](config/accounts.example.yaml) 复制为 `~/.wnab/config/accounts.yaml`，填入实际 BotID、Secret、审核模型和凭据、OpenCode 模型；只启用已配置的 Bot。凭据只放在本地配置或环境变量里。
+1. 解压 `why-not-ask-bot-v1.0.0.zip`。源码检出则先用 `python3 build_zip.py --build-web` 打包；安装包已包含管理台，不需要 Node.js。
+2. 创建仅自己能访问的 `~/.wnab/config/`（Linux / macOS：`install -d -m 700 ~/.wnab ~/.wnab/config`）。将 [`config/settings.example.yaml`](config/settings.example.yaml) 复制为 `~/.wnab/config/settings.yaml`，填启动项：`data_root`、`admin`、`opencode`、`parallel_tasks`，并生成 `encryption_key`（Base64 编码的 32 字节随机数，用于加密 Bot Secret 与模型 API key）。
 3. 从解压后的目录运行 `python3 start.py`（Windows 可用 `py -3 start.py`）。管理台默认通过回环地址访问；`python3 start.py --no-browser` 可输出本机地址。无固定密码时链接包含访问令牌，只供自己使用。关掉网页不会停服务。
-4. 启动桥接后从授权私聊发一条消息，或在群里 `@` 机器人。确认收到任务编号和最终结果，再扩大使用范围。
+4. 在管理台配置模型接入、提示词、意图审核器、资源、角色和 Bot。Bot 可选默认审核器和回复风格提示词，会话可覆盖角色和审核器。「系统管理 → 配置指引」有人类版和 AI 版。Bot Secret 和模型 API Key 保存后不再显示。
+5. 在「机器人管理」启动桥接，从授权私聊发一条消息，或在群里 `@` 机器人。确认收到任务编号和最终结果，再扩大使用范围。
 
 `~/.wnab` 保存配置、状态库、日志和本地运行信息。`data_root` 决定会话工作目录；已有会话升级时保留原绝对路径。可通过 `--home` 或 `WNAB_HOME` 指定其他应用目录。
 
@@ -35,7 +37,7 @@
 
 - **持久运行：** Linux 可用 [`deploy/wnab.service`](deploy/wnab.service) 创建 systemd 用户服务。服务默认程序目录为 `~/software/why-not-ask-bot`，需先运行 `python3 start.py --prepare`。用 `systemctl --user status wnab` 和 `journalctl --user -u wnab` 查看状态。
 - **权限：** 从空资源角色开始，只按需要授权。Shell、Skill 脚本、MCP 和 Code Mode 以各自进程或上游权限运行，应用授权不是操作系统沙箱。
-- **远程只读访问：** 如确需 HTTPS 反代，设置固定管理端口、独立 Basic 密码和匹配的 `admin.public_origin`，上游保留原始 `Host`。不要记录 `Authorization`。默认可直接用回环地址。
-- **升级：** 先让正在处理的任务结束，停止旧实例并备份应用目录与 SQLite。迁移数据后只启动一套服务，核对 Bot 连通性和原会话，不要同时连接同一个 Bot。
+- **远程管理：** 如需 HTTPS 反代，设置固定管理端口、独立 Basic 密码和匹配的 `admin.public_origin`，上游保留原始 `Host`。管理台接受该地址的同源写请求；不要记录 `Authorization`。默认可直接用回环地址。
+- **升级：** 先让正在处理的任务结束，停止旧实例并保留一份数据库与配置备份。新版只读取 `settings.yaml` 中的启动项；旧 `accounts.yaml` 中的 Bot、审核器和权限须迁入 SQLite，凭据加密保存。迁移步骤见 [AI_INSTALL.md](AI_INSTALL.md)。启动后核对 Bot 连通性和原会话，不要同时连接同一个 Bot。
 
 维护代码见 [AGENTS.md](AGENTS.md)，委托 AI 安装、升级和验收见 [AI_INSTALL.md](AI_INSTALL.md)。项目采用 [Apache License 2.0](LICENSE)。

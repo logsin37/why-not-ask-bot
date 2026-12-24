@@ -28,14 +28,9 @@ def context_path(directory: Path) -> Path:
 
 
 def utc_timestamp(nanoseconds: int) -> str:
-    """纳秒 Unix 时间 → 保留纳秒的 UTC 时间，与文件 modified_at 同一格式。"""
+    """纳秒 Unix 时间 → 保留纳秒的 UTC 时间。"""
     seconds, fraction = divmod(nanoseconds, 1_000_000_000)
     return f"{datetime.fromtimestamp(seconds, UTC).strftime('%Y-%m-%dT%H:%M:%S')}.{fraction:09d}Z"
-
-
-def modified_at(info: os.stat_result) -> str:
-    """文件修改时间的 UTC 纳秒格式；管理台预览回复风格文件时用作版本号。"""
-    return utc_timestamp(info.st_mtime_ns)
 
 
 def next_version(previous: str | None = None) -> str:

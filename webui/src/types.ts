@@ -1,4 +1,4 @@
-/** Read-only API contract of the bridge admin backend. */
+/** API contract of the bridge admin backend: read-only records plus the configuration management endpoints. */
 import type { TableProps } from 'antd';
 
 /** antd table column list for a row type (the root `antd` entry does not export ColumnsType). */
@@ -33,14 +33,18 @@ export interface ReviewRow {
   started: number;
   channel: string | null;
   account_id: string | null;
-  model: string;
+  /** Reviewer the call was made with, as stored with the record. Null for records written before reviewers were configurable. */
+  reviewer_code: string | null;
+  reviewer_name: string | null;
   outcome: Outcome;
   elapsed_ms: number | null;
   inbox_seq: number | null;
   reason_code: string | null;
 }
 
+/** Single record; the model is a technical detail that only this endpoint gives, never a list. */
 export interface ReviewDetail extends ReviewRow {
+  model: string;
   http_status: number | null;
   finish_reason: string | null;
   usage: Record<string, number> | null;
@@ -48,28 +52,6 @@ export interface ReviewDetail extends ReviewRow {
   request_payload: { model: string; response_format: { type: string }; messages: Array<{ role: string; content: string }> } | null;
   response: { verdict?: string; reason_code?: string; reason?: string } | null;
   provider_response: Record<string, unknown> | null;
-}
-
-export interface ReviewerRow {
-  id: string;
-  name?: string;
-  model: string;
-  base_url?: string | null;
-  has_key: boolean;
-  /** Latest review call made with the same model; historical endpoints are not recorded. */
-  last_call?: ReviewRow | null;
-}
-
-export type ReviewerDetail = ReviewerRow & Record<string, unknown>;
-
-export interface ReplyStylePreview {
-  path: string;
-  markdown: string;
-}
-
-export interface ReviewerPromptPreview {
-  source: 'custom' | 'builtin';
-  markdown: string;
 }
 
 export interface SessionRow {
@@ -185,17 +167,29 @@ export interface SystemSettings {
   [key: string]: unknown;
 }
 
+/** GET /api/status：桥接 worker 的运行态。`running` 与保存账号时的 `restartRequired` 同源。 */
+export interface BridgeStatus {
+  running: boolean;
+  /** 一次启停正在进行；不是任务数。 */
+  busy: boolean;
+  /** 最近一次启动或运行失败的原因，没有则为空串。 */
+  error?: string | null;
+  /** 各 Bot 的企微长连接是否已认证。 */
+  connected?: Record<string, boolean>;
+}
+
 /** Options for the record (review / session) filters, taken from stored records rather than current config. */
 export interface RecordFilters {
   accounts: Array<{ id: string; channel: string }>;
-  models: string[];
+  /** Reviewers that stored review records name: the snapshot code and name of each. */
+  reviewers: Array<{ code: string; name: string | null }>;
 }
 
 export interface ReviewFilter {
   channel?: string;
   account_id?: string;
   outcome?: string;
-  model?: string;
+  reviewer_code?: string;
 }
 
 export interface SessionFilter {
@@ -372,3 +366,302 @@ export interface AttachmentCleanupDetail {
   /** True when the bridge marked this run `error` at its next start because the process went away mid-run. */
   interrupted?: boolean;
 }
+
+/**
+ * 配置管理契约（/api/models、/api/prompts、/api/intent-reviewers、/api/resources、/api/roles、
+ * /api/accounts、/api/sessions/{id}/role、/api/sessions/{id}/reviewer），对应后端 bridge/admin_config.py。
+ *
+ * 字段为 camelCase。读取时密钥只有 `hasApiKey` / `hasSecret`；写入时 `apiKey`、`secret` 只收不发，
+ * 省略表示保持不变。PUT 省略的字段保持不变，可为 null 的字段传 null 表示清空；多出的字段会被拒绝，
+ * 所以写请求只带这里列出的字段。个别读取字段同时接受早期约定的别名（见各字段注释）。
+ */
+
+/** 列表接口返回数组或 `{ items, total, … }`；`itemsOf` 两种都读。 */
+export type ListResponse<T> = T[] | { items: T[]; total?: number; page?: number; page_size?: number };
+
+export interface ModelConfig {
+  code: string;
+  name: string;
+  baseUrl: string;
+  modelId: string;
+  /** 是否已保存 API Key（早期约定写作 `hasKey`）；Key 本身不会返回。 */
+  hasApiKey?: boolean;
+  hasKey?: boolean;
+  /** Unix seconds. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** 新建模型：API Key 必填。 */
+export interface ModelCreateInput {
+  code: string;
+  name: string;
+  baseUrl: string;
+  modelId: string;
+  apiKey: string;
+}
+
+/** 更新模型：省略的字段保持不变；带上 `apiKey` 表示替换（null 表示清除）。 */
+export interface ModelUpdateInput {
+  name?: string;
+  baseUrl?: string;
+  modelId?: string;
+  apiKey?: string;
+}
+
+/** What a prompt is used for. Fixed when the prompt is created. */
+export type PromptScene = 'intent_review' | 'reply_style';
+
+export interface PromptConfig {
+  code: string;
+  /** 所属场景：`intent_review` 给意图审核器使用，`reply_style` 是 Bot 的回复风格（早期约定写作 `scenarioCode`）。 */
+  scene?: string;
+  scenarioCode?: string;
+  name: string;
+  content: string;
+  /** 内置的默认提示词：不能删除，可以修改和恢复。 */
+  isDefault: boolean;
+  /** Unix seconds. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** 写入提示词：新建时选择 `scene`，创建后不能修改，所以更新时不带。 */
+export interface PromptInput {
+  code?: string;
+  scene?: PromptScene;
+  name: string;
+  content: string;
+}
+
+/** GET /api/intent-reviewers 的一项：入站请求派发前做安全审核所用的模型、提示词和超时。 */
+export interface IntentReviewerConfig {
+  code: string;
+  name: string;
+  /** /api/models 的 code。 */
+  modelCode: string;
+  /** 场景为 `intent_review` 的提示词。 */
+  promptCode: string;
+  /** 秒，0 < timeout ≤ 120。 */
+  timeout: number;
+  /** false：所选模型还没有填写 API Key（或尚未选择），审核不会放行。 */
+  ready?: boolean;
+  sessions: number;
+  /** Unix seconds. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** 新建意图审核器。 */
+export interface IntentReviewerInput {
+  code: string;
+  name: string;
+  modelCode: string;
+  promptCode: string;
+  timeout: number;
+}
+
+/** 更新意图审核器：code 创建后不可修改，写请求不带。 */
+export type IntentReviewerUpdateInput = Omit<IntentReviewerInput, 'code'>;
+
+/** 可以手工登记的资源类型；本机 Skill 由后台动态列出，只读。 */
+export type ResourceKind = 'path' | 'tool' | 'mcp';
+export type PathMode = 'read' | 'write';
+export type PathConcurrency = 'parallel' | 'exclusive';
+
+export interface ResourceConfig {
+  code: string;
+  /** path / tool / mcp / skill。 */
+  kind: string;
+  description: string;
+  /** path: 绝对路径（可用 `~` 或 `@system-temp`）。 */
+  path?: string | null;
+  /** path: read / write 至少一项。 */
+  modes?: PathMode[] | null;
+  /** path: 可写路径的调度方式，缺省为 exclusive。 */
+  concurrency?: PathConcurrency | null;
+  /** tool / mcp: OpenCode 权限动作名。 */
+  action?: string | null;
+  /** tool: 匹配规则。 */
+  pattern?: string | null;
+  /** tool: 工作目录，仅 shell 使用。 */
+  workdir?: string | null;
+  /** skill: Skill 名。 */
+  skill?: string | null;
+  /** true：`~/.agents/skills` 下的本机 Skill，自动出现、只读。 */
+  dynamic?: boolean;
+  /** 来源：`stored` 或 `skill`。 */
+  source?: string | null;
+  /** 引用它的角色。 */
+  usedByRoles?: string[];
+}
+
+/** GET /api/resources 的对象形态：列表之外还带着后台已知的原生动作。 */
+export interface ResourceList {
+  items?: ResourceConfig[];
+  total?: number;
+  nativeActions?: string[];
+}
+
+/** 写入资源：只带所选类型的字段；类型创建后不能修改。 */
+export interface ResourceInput {
+  code?: string;
+  kind: ResourceKind;
+  description: string;
+  path?: string;
+  modes?: PathMode[];
+  concurrency?: PathConcurrency;
+  action?: string;
+  pattern?: string;
+  workdir?: string | null;
+}
+
+export interface RoleConfig {
+  code: string;
+  name: string;
+  description?: string | null;
+  /** 引用的资源 code（早期约定写作 `resourceCodes`），可以包含本机 Skill。 */
+  resources?: string[];
+  resourceCodes?: string[];
+  /** 把它列为可用角色的账号。 */
+  accounts?: string[];
+  /** 把它设为默认角色的账号。 */
+  isDefaultFor?: string[];
+  /** 单独指定了它的会话数。 */
+  sessions?: number;
+  /** Unix seconds. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface RoleInput {
+  code?: string;
+  name: string;
+  description?: string;
+  resources: string[];
+}
+
+/** 按 Bot 调用 wecom-cli 做人员登记的入口；`configDir` 是 CLI 的授权目录。 */
+export interface WecomIdentity {
+  /** 命令名（如 `wecom-cli`）或可执行文件的绝对路径。 */
+  cli: string;
+  configDir: string;
+}
+
+export interface AccountConfig {
+  code: string;
+  name: string;
+  channel: string;
+  botId: string;
+  enabled: boolean;
+  /** 是否已保存 Bot Secret；Secret 本身不会返回。 */
+  hasSecret: boolean;
+  externalTenant?: string | null;
+  mentionPrefix?: string | null;
+  /** 默认意图审核器（/api/intent-reviewers 的 code）：没有单独指定审核器的会话使用它；null 表示不设。 */
+  defaultReviewerCode?: string | null;
+  /** 回复风格提示词（scene 为 `reply_style` 的提示词 code）；null 表示不附加回复风格。 */
+  replyStylePromptCode?: string | null;
+  /** 默认角色，必须是可用角色之一（早期约定写作 `defaultRoleCode`）；null 表示不设。 */
+  defaultRole?: string | null;
+  defaultRoleCode?: string | null;
+  /** 可用角色（早期约定写作 `roleCodes`）。 */
+  roles?: string[];
+  roleCodes?: string[];
+  /** 任务代管人：可以代发起人查询、续接任务的发消息人 ID。 */
+  taskDelegates?: string[];
+  /** 发言人显示名：发消息人 ID → 名称。 */
+  userNames?: Record<string, string>;
+  /** 群聊显示名：群 ID → 名称。 */
+  groupNames?: Record<string, string>;
+  /** null 或缺省：不启用企微身份登记。 */
+  wecomIdentity?: WecomIdentity | null;
+  /** 已有任务或会话历史的账号不能删除，只能停用。 */
+  hasHistory?: boolean;
+  /** Unix seconds. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** 新建账号；`secret` 只收不发。停用的账号可以不填 `secret`。 */
+export interface AccountCreateInput {
+  code: string;
+  name: string;
+  channel: string;
+  botId: string;
+  enabled: boolean;
+  secret?: string;
+  externalTenant?: string | null;
+  mentionPrefix?: string | null;
+  defaultReviewerCode?: string | null;
+  replyStylePromptCode?: string | null;
+  defaultRole?: string | null;
+  roles: string[];
+  taskDelegates?: string[];
+  userNames?: Record<string, string>;
+  groupNames?: Record<string, string>;
+  wecomIdentity?: WecomIdentity | null;
+}
+
+/**
+ * 更新账号：code、channel 与 botId 创建后不可修改，写请求不带（后台拒绝更换 BotID，换机器人请新建账号）；
+ * 省略的字段保持不变。
+ */
+export interface AccountUpdateInput {
+  name?: string;
+  enabled?: boolean;
+  secret?: string;
+  externalTenant?: string | null;
+  mentionPrefix?: string | null;
+  defaultReviewerCode?: string | null;
+  replyStylePromptCode?: string | null;
+  defaultRole?: string | null;
+  roles?: string[];
+  taskDelegates?: string[];
+  userNames?: Record<string, string>;
+  groupNames?: Record<string, string>;
+  wecomIdentity?: WecomIdentity | null;
+}
+
+/**
+ * 保存账号的响应。`connectionChanged`：这次保存新增或修改了桥接启动时才读取的连接信息，要等桥接（重新）启动才生效；
+ * 角色授权、默认审核器和回复风格即时生效，为 false。`restartRequired`：桥接正在运行，所以要重启才生效；为 false 而连接信息有改动时，
+ * 说明桥接没有运行，下次启动即生效。旧版后台只有 `restartRequired`。
+ */
+export type AccountSaved = AccountConfig & { connectionChanged?: boolean; restartRequired?: boolean };
+
+/** GET / PUT /api/sessions/{id}/role 的结果。 */
+export interface SessionRole {
+  sessionId: string;
+  accountId: string;
+  chatType: string;
+  chatId: string;
+  /** 单独指定的角色；null 表示没有覆盖、继承账号默认角色。 */
+  roleCode: string | null;
+  inherited: boolean;
+  /** 实际生效的角色：覆盖或账号默认；角色已不存在或不再分配给该账号时为 null。 */
+  effectiveRoleCode: string | null;
+}
+
+/** GET / PUT /api/sessions/{id}/reviewer 的结果。 */
+export interface SessionReviewer {
+  /** 单独指定的审核器；null 表示没有覆盖、继承 Bot 的默认审核器。 */
+  reviewerCode: string | null;
+  inherited: boolean;
+  /** 实际生效的审核器：覆盖或 Bot 默认；两者都没有，或审核器已不存在时为 null。 */
+  effectiveReviewerCode: string | null;
+}
+
+/** 给会话指定角色，会话可以还没出现过：按账号、会话类型和企微 ID（私聊是用户 ID，群聊是群 ID）定位。 */
+export interface ChatRoleInput {
+  accountId: string;
+  chatType: 'single' | 'group';
+  chatId: string;
+  /** 账号的可用角色之一。 */
+  roleCode: string;
+}
+
+/** POST /api/session-roles 的结果：这条指定对应的会话信息；会话还没产生时可能没有 `sessionId`。 */
+export type ChatRoleResult = Omit<SessionRole, 'sessionId'> & { sessionId?: string | null };
+
+export type ConfigGuideAudience = 'human' | 'ai';

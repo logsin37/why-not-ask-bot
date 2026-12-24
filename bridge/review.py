@@ -1,9 +1,13 @@
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import re
 import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Literal
 
 import httpx
@@ -13,6 +17,7 @@ from .config import ClassifierConfig
 from .domain import InboundMessage, StrictModel
 from .store import Store
 
+log = logging.getLogger(__name__)
 
 SECRET_FIELDS = {
     "apikey", "xapikey", "secret", "clientsecret", "botsecret", "password", "passwd", "token", "accesstoken",
@@ -177,32 +182,100 @@ def redact_provider_response(body, credentials: tuple[str, ...]):
     return upstream
 
 
+@dataclass(frozen=True)
+class ReviewSetup:
+    """一次审核使用的审核器、模型接入、提示词与超时；审核开始时按本轮消息读出，之后的热更新不影响这一次。
+
+    reviewer_code 与 reviewer_name 是这次审核实际使用的审核器，审核开始时写进审核记录。
+    """
+
+    model_id: str
+    prompt: str
+    timeout: float
+    default_prompt: bool
+    base_url: str = ""
+    api_key: str = field(default="", repr=False)
+    model_code: str | None = None
+    prompt_code: str | None = None
+    reviewer_code: str | None = None
+    reviewer_name: str | None = None
+
+
+def audit_credentials(credentials, bearer: str = "") -> tuple[str, ...]:
+    """需要从审核记录里抹掉的凭据；长的在前，避免只遮住较长凭据的一部分。"""
+    return tuple(sorted({value for value in (*credentials, bearer) if value}, key=lambda value: (-len(value), value)))
+
+
 class Reviewer:
-    def __init__(self, client: httpx.AsyncClient, config: ClassifierConfig, store: Store, *, credentials: tuple[str, ...] = ()):
+    """意图审核器。
+
+    运行时的配置入口只有 message_loader：每次审核开始时把本轮消息交给它，按账号、会话类型和会话 ID 取一份
+    ReviewSetup 快照（审核器、模型接入、解密后的 API key、提示词、超时），这一次审核全程使用它，管理台随后的
+    热更新只影响新的审核。返回 None 表示这条消息解析不到可用的审核器，记为 not_configured 且不放行；
+    解密失败或配置损坏时由它抛异常。解密出的 API key 与 Bot Secret、管理密码一样列入审核记录的脱敏。
+
+    client 加 config 是固定配置的审核器，只供测试直接指定模型接入与提示词，不能按消息切换审核器。
+    """
+
+    def __init__(self, client: httpx.AsyncClient | None = None, config: ClassifierConfig | None = None,
+                 store: Store | None = None, *, credentials: tuple[str, ...] = (),
+                 message_loader: Callable[[InboundMessage], ReviewSetup | None] | None = None):
+        if message_loader is None and (client is None or config is None):
+            raise ValueError("Reviewer 需要 message_loader（按消息取审核配置快照），或 client 与 config（固定配置）")
         self.client = client
         self.config = config
         self.store = store
-        self.prompt = review_prompt(config)
-        self.prompt_sha256 = hashlib.sha256(self.prompt.encode()).hexdigest()
-        authorization = client.headers.get("Authorization", "")
-        bearer = authorization[7:] if authorization[:7].lower() == "bearer " else ""
-        self.audit_credentials = tuple(sorted({value for value in (*credentials, bearer) if value},
-                                              key=lambda value: (-len(value), value)))
+        self.message_loader = message_loader
+        bearer = ""
+        if client is not None:
+            authorization = client.headers.get("Authorization", "")
+            bearer = authorization[7:] if authorization[:7].lower() == "bearer " else ""
+        self.audit_credentials = audit_credentials(credentials, bearer)
+        if config is not None:
+            self.prompt = review_prompt(config)
+            self.prompt_sha256 = hashlib.sha256(self.prompt.encode()).hexdigest()
+
+    def setup(self, message: InboundMessage) -> ReviewSetup | None:
+        if self.message_loader is not None:
+            return self.message_loader(message)
+        return ReviewSetup(model_id=self.config.model, prompt=self.prompt, timeout=self.config.timeout,
+                           default_prompt=self.config.prompt is None)
+
+    @asynccontextmanager
+    async def _connect(self, setup: ReviewSetup):
+        if self.client is not None:
+            yield self.client
+            return
+        # 模型接入可以热更新：每次审核按快照里的地址和密钥新建客户端，不复用旧连接。
+        async with httpx.AsyncClient(base_url=setup.base_url.rstrip("/") + "/",
+                                     headers={"Authorization": f"Bearer {setup.api_key}"}, timeout=setup.timeout,
+                                     follow_redirects=False, trust_env=False) as client:
+            yield client
 
     async def review(self, message: InboundMessage, previous: str | None, *, inbox_seq: int | None,
                      images: list[str] | None = None) -> ReviewDecision | None:
+        # 解密失败或配置损坏时 message_loader 抛异常，由入站循环按内部错误关闭这条消息：审核不可用即不放行。
+        setup = self.setup(message)
+        if setup is None:
+            call_id = self.store.begin_review(inbox_seq, "", "", {}, payload={"reason": "not_configured"})
+            self.store.finish_review(call_id, "error", "not_configured", 0, None, None, None, None, provider_response=None)
+            log.error("这条消息所在会话没有可用的意图审核器，本次请求不放行")
+            return None
         data = {"text": message.text, "quote": message.quote_text, "preceding_task": previous}
-        options = {"model": self.config.model, "response_format": {"type": "json_object"}}
-        prompt = f"{self.prompt}\n\n{IMAGE_REVIEW_RULE}" if images else self.prompt
-        response_credentials = self.audit_credentials
+        options = {"model": setup.model_id, "response_format": {"type": "json_object"}}
+        prompt = f"{setup.prompt}\n\n{IMAGE_REVIEW_RULE}" if images else setup.prompt
+        # 按消息取快照时 API key 来自解密结果，不在固定客户端的请求头里，这里补进脱敏清单。
+        audit = (self.audit_credentials if self.message_loader is None
+                 else audit_credentials(self.audit_credentials, setup.api_key))
+        response_credentials = audit
         if images:
             response_credentials += tuple(image.split(",", 1)[1] for image in images)
         payload = {**options, "messages": [{"role": "system", "content": prompt},
                                             {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]}
-        recorded_options = {**options, "model": redact_audit(options["model"], self.audit_credentials)}
-        recorded_data = {key: redact_audit(value, self.audit_credentials) for key, value in data.items()}
+        recorded_options = {**options, "model": redact_audit(options["model"], audit)}
+        recorded_data = {key: redact_audit(value, audit) for key, value in data.items()}
         recorded_payload = {**recorded_options, "messages": [
-            {"role": "system", "content": redact_audit(prompt, self.audit_credentials)},
+            {"role": "system", "content": redact_audit(prompt, audit)},
             {"role": "user", "content": json.dumps(recorded_data, ensure_ascii=False)},
         ]}
         if images:
@@ -212,16 +285,19 @@ class Reviewer:
                     {"type": "text", "text": user_message["content"]},
                     *({"type": "image_url", "image_url": {"url": url}} for url in urls),
                 ]
-        prompt_digest = hashlib.sha256(prompt.encode()).hexdigest() if images else self.prompt_sha256
-        call_id = self.store.begin_review(inbox_seq, recorded_options["model"], prompt_digest,
-                                          {**recorded_options, "timeout_seconds": self.config.timeout}, payload=recorded_payload)
+        # 审核器取自这同一份快照：记录写审核开始时的 code/name，之后改名或改绑不影响已有记录。
+        call_id = self.store.begin_review(inbox_seq, recorded_options["model"],
+                                          hashlib.sha256(prompt.encode()).hexdigest(),
+                                          {**recorded_options, "timeout_seconds": setup.timeout}, payload=recorded_payload,
+                                          reviewer_code=setup.reviewer_code, reviewer_name=setup.reviewer_name)
         started = time.monotonic()
         outcome, reason = "error", "internal_error"
         status = finish = usage = result_json = None
         upstream = None
         try:
-            async with asyncio.timeout(self.config.timeout):
-                response = await self.client.post("chat/completions", json=payload)
+            async with asyncio.timeout(setup.timeout):
+                async with self._connect(setup) as client:
+                    response = await client.post("chat/completions", json=payload)
             status = response.status_code
             try:
                 body = response.json()
@@ -249,7 +325,7 @@ class Reviewer:
                 return None
             decision = ReviewDecision.model_validate(json.loads(content, object_pairs_hook=unique_json))
             # Existing custom rules may still return a two-field block verdict.
-            if self.config.prompt is None and decision.verdict == "block" and decision.reason is None:
+            if setup.default_prompt and decision.verdict == "block" and decision.reason is None:
                 reason = "invalid_response"
                 return None
             conclusion = decision.model_dump(exclude_none=True)

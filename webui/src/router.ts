@@ -8,7 +8,6 @@ import { useCallback, useMemo, useSyncExternalStore } from 'react';
 export type RouteName =
   | 'overview'
   | 'bots'
-  | 'reviewers'
   | 'reviews'
   | 'inbound'
   | 'task-queue'
@@ -17,6 +16,12 @@ export type RouteName =
   | 'attachments'
   | 'system-settings'
   | 'scheduled-tasks'
+  | 'configuration-guide'
+  | 'models'
+  | 'prompts'
+  | 'intent-review'
+  | 'resources'
+  | 'roles'
   | 'not-found';
 
 export interface Route {
@@ -28,7 +33,6 @@ export interface Route {
 const ROUTES: Record<string, RouteName> = {
   '/': 'overview',
   '/bots': 'bots',
-  '/reviewers': 'reviewers',
   '/reviews': 'reviews',
   '/inbound': 'inbound',
   '/task-queue': 'task-queue',
@@ -37,12 +41,17 @@ const ROUTES: Record<string, RouteName> = {
   '/attachments': 'attachments',
   '/system-settings': 'system-settings',
   '/scheduled-tasks': 'scheduled-tasks',
+  '/configuration-guide': 'configuration-guide',
+  '/models': 'models',
+  '/prompts': 'prompts',
+  '/intent-review': 'intent-review',
+  '/resources': 'resources',
+  '/roles': 'roles',
 };
 
 const TITLES: Record<RouteName, string> = {
   overview: '总览',
   bots: '机器人管理',
-  reviewers: '审核器管理',
   reviews: '审核记录',
   inbound: '消息入站记录',
   'task-queue': '任务队列',
@@ -51,13 +60,18 @@ const TITLES: Record<RouteName, string> = {
   attachments: '附件',
   'system-settings': '系统设置',
   'scheduled-tasks': '定时任务记录',
+  'configuration-guide': '配置指引',
+  models: '模型对接',
+  prompts: '提示词',
+  'intent-review': '意图审核器',
+  resources: '资源',
+  roles: '角色',
   'not-found': '页面不存在',
 };
 
 /** Menu group key of each grouped page; pages left out (overview) sit at the top level. */
 export const GROUP_OF: Record<string, string> = {
   '/bots': 'bot',
-  '/reviewers': 'bot',
   '/reviews': 'bot',
   '/inbound': 'bot',
   '/task-queue': 'bot',
@@ -66,6 +80,12 @@ export const GROUP_OF: Record<string, string> = {
   '/attachments': 'bot',
   '/system-settings': 'system',
   '/scheduled-tasks': 'system',
+  '/configuration-guide': 'system',
+  '/models': 'system',
+  '/prompts': 'system',
+  '/intent-review': 'system',
+  '/resources': 'system',
+  '/roles': 'system',
 };
 
 /** Breadcrumb text of each menu group key (the same keys NavMenu uses). */

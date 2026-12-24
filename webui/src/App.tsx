@@ -9,7 +9,6 @@ import { GROUP_OF, GROUP_TITLES, useRoute } from './router';
 import { OverviewPage } from './pages/OverviewPage';
 
 const BotsPage = lazy(() => import('./pages/BotsPage').then((m) => ({ default: m.BotsPage })));
-const ReviewersPage = lazy(() => import('./pages/ReviewersPage').then((m) => ({ default: m.ReviewersPage })));
 const ReviewsPage = lazy(() => import('./pages/ReviewsPage').then((m) => ({ default: m.ReviewsPage })));
 const InboundPage = lazy(() => import('./pages/InboundPage').then((m) => ({ default: m.InboundPage })));
 const TaskQueuePage = lazy(() => import('./pages/TaskQueuePage').then((m) => ({ default: m.TaskQueuePage })));
@@ -18,6 +17,12 @@ const ImUsersPage = lazy(() => import('./pages/ImUsersPage').then((m) => ({ defa
 const AttachmentsPage = lazy(() => import('./pages/AttachmentsPage').then((m) => ({ default: m.AttachmentsPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const ScheduledTasksPage = lazy(() => import('./pages/ScheduledTasksPage').then((m) => ({ default: m.ScheduledTasksPage })));
+const ConfigurationGuidePage = lazy(() => import('./pages/ConfigurationGuidePage').then((m) => ({ default: m.ConfigurationGuidePage })));
+const ModelsPage = lazy(() => import('./pages/ModelsPage').then((m) => ({ default: m.ModelsPage })));
+const PromptsPage = lazy(() => import('./pages/PromptsPage').then((m) => ({ default: m.PromptsPage })));
+const IntentReviewPage = lazy(() => import('./pages/IntentReviewPage').then((m) => ({ default: m.IntentReviewPage })));
+const ResourcesPage = lazy(() => import('./pages/ResourcesPage').then((m) => ({ default: m.ResourcesPage })));
+const RolesPage = lazy(() => import('./pages/RolesPage').then((m) => ({ default: m.RolesPage })));
 
 type Status = { running: boolean; busy: boolean; error: string };
 
@@ -66,7 +71,6 @@ export function App() {
   const pages = {
     overview: <OverviewPage />,
     bots: <BotsPage />,
-    reviewers: <ReviewersPage />,
     reviews: <ReviewsPage />,
     inbound: <InboundPage />,
     'task-queue': <TaskQueuePage />,
@@ -75,6 +79,12 @@ export function App() {
     attachments: <AttachmentsPage />,
     'system-settings': <SettingsPage />,
     'scheduled-tasks': <ScheduledTasksPage />,
+    'configuration-guide': <ConfigurationGuidePage />,
+    models: <ModelsPage />,
+    prompts: <PromptsPage />,
+    'intent-review': <IntentReviewPage />,
+    resources: <ResourcesPage />,
+    roles: <RolesPage />,
     'not-found': <Result status="404" title="页面不存在" />,
   };
   const group = GROUP_OF[route.path];

@@ -1,3 +1,5 @@
+# 旧版（0.x）账号配置样例，取自当时的 config/accounts.example.yaml。
+# 账号配置已迁入状态库，这里只作为“账号自带 access 配置”这种内存权限来源的测试样例。
 # 复制成 config/accounts.yaml，填真实凭据。Git 会忽略 accounts.yaml。
 # 缩进用两个空格。ID、路径和密钥用引号包起来，true / false 不加引号。
 
@@ -34,7 +36,6 @@ accounts:
     enabled: false # 填好真实 BotID 和 Secret 后设为 true。
     external_tenant: null # 可选的企业备注。
     mention_prefix: null # 可选。显示名带空格时填完整前缀，例如 "@协作 助手"。
-    # default_reply_style_markdown_path: "~/.wnab/default_reply_style.md" # 仅本 Bot，文件缺失时忽略。
     task_delegates: [] # 可选。允许代查、续接或取消原会话他人任务的 userid。
     # user_names: {"回调中的 userid": "张三"} # 可选，私聊和群聊中的发言人显示名。
     # group_names: {"回调中的 chatid": "项目群"} # 可选，群聊显示名。

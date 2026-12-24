@@ -274,7 +274,7 @@ def test_permission_rules_open_only_current_resources_and_artifacts(account, tmp
 
 
 def test_sample_config_disables_bots_and_rejects_duplicate_bot_ids():
-    config = load_config(Path(__file__).parents[1] / "config/accounts.example.yaml")
+    config = load_config(Path(__file__).parent / "fixtures" / "legacy_accounts.yaml")
     assert not any(account.enabled for account in config.accounts)
     config.accounts[1].bot_id = config.accounts[0].bot_id
     with pytest.raises(ValidationError, match="重复账号或 BotID"):

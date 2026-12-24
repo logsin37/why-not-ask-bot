@@ -6,13 +6,12 @@ import sqlite3
 from contextlib import closing
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import admin
-from bridge.config import AdminConfig
 from bridge.main import state_directory
 from bridge.store import Store
-from test_admin_records import add_account, add_chat, add_task
+import support
+from test_admin_records import add_chat, add_task
 
 
 TOKEN = {"Authorization": "Bearer fixture-token"}
@@ -53,34 +52,23 @@ TASKS = (
     (8, T_DONE, "succeeded", "ses-path", "single", "user-path", ()),
 )
 
-def config_for(home):
+def resources_for(home):
+    """任务行里权限快照使用的资源定义（与资源模型的 JSON 形态一致）。"""
     work = home / "work"
-    resources = {
+    return {
         "nested": {"kind": "path", "description": "子目录", "path": str(work / "alpha/nested"), "modes": ["read", "write"]},
         "parent": {"kind": "path", "description": "父目录", "path": str(work / "alpha"), "modes": ["read", "write"]},
         "sibling": {"kind": "path", "description": "相似前缀不重叠", "path": str(work / "alpha-other"), "modes": ["read", "write"]},
-    }
-    return {
-        "accounts": [{
-            "id": ACCOUNT, "bot_id": "fixture-bot", "secret": "CONFIG_SECRET", "enabled": True,
-            "access": {"resources": resources,
-                       "roles": {"worker": {"resources": list(resources)}},
-                       "default_role": "worker"},
-        }],
-        "classifier": {"api_key": "CLASSIFIER_SECRET"},
     }
 
 @pytest.fixture
 def seeded(tmp_path):
     home = tmp_path.resolve()
-    manager = admin.Manager(home)
-    manager.path.write_text(json.dumps(config_for(home), ensure_ascii=False), encoding="utf-8")
-    config = manager.validate_config(manager.raw())
-    resources = {key: item.model_dump(mode="json")
-                 for key, item in config.accounts[0].access.resources.items()}
+    manager = support.manager_for(home)
+    support.seed(manager.repository(), role="worker")
+    resources = resources_for(home)
     db_path = state_directory(home) / "bridge.sqlite"
     with closing(Store(db_path)) as store, store.db:
-        add_account(store, ACCOUNT)
         for chat_type, chat_id, session_id in CHATS:
             add_chat(store, ACCOUNT, chat_type, chat_id, session_id, owner="OWNER_SECRET")
         store.db.executemany(
@@ -108,7 +96,7 @@ def seeded(tmp_path):
     return home, manager, db_path
 
 def client(manager):
-    return TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig())))
+    return support.client(manager)
 
 def assert_no_secrets(value):
     raw = json.dumps(value, ensure_ascii=False)

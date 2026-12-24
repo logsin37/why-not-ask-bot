@@ -8,16 +8,15 @@ import sqlite3
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 
-import httpx
-from pydantic import ValidationError
-
-from .config import load_config
-from .domain import Account, InboundMessage, RoleBinding
+from .crypto import Vault, generate_key
+from .domain import InboundMessage
 from .opencode import OpenCode
 from .platform_paths import HOME_ENV, LEGACY_HOME_ENV, directory_lock, private_directory, resolve_home
+from .repository import Repository
 from .review import Reviewer
 from .service import Bridge
-from .store import Store, role_binding
+from .settings import Runtime, Settings, load_settings
+from .store import Store
 from .wecom import WeCom
 
 log = logging.getLogger(__name__)
@@ -38,48 +37,53 @@ def state_lock(root):
         yield state
 
 
-def manage_access(config, args) -> None:
-    change = args.access_set or args.access_clear
-    account_id = change[0] if change else args.access_list
-    account = next((item for item in config.accounts if item.id == account_id), None)
-    if account is None:
-        raise ValueError(f"配置中没有账号 {account_id}")
+def open_repository(settings: Settings) -> Repository:
+    """状态库里的配置仓储：首次打开时建表、迁移并补上默认提示词。"""
+    vault = Vault(settings.encryption_key.get_secret_value())
+    return Repository.open(state_directory(settings.home) / "bridge.sqlite", vault, root=settings.root,
+                           app_home=settings.home)
 
-    if change and change[1] not in {"direct", "user", "group"}:
-        raise ValueError("会话类型必须是 direct（私聊）或 group（群聊）")
-    scope = "user" if change and change[1] == "direct" else change[1] if change else None
-    if args.access_set:
-        binding = access_assignment(account, change[3])
 
-    store = Store(state_directory(config.home) / "bridge.sqlite")
+def manage_access(settings: Settings, args) -> None:
+    """会话授权命令：查看、指定或清除某个会话的角色覆盖；清除后回落到账号默认角色。
+
+    按账号、会话类型和平台会话 ID 定位：会话还没有出现过时也可以先指定，这时只在状态库里登记会话行，
+    不建 OpenCode 会话。角色按有效角色处理，没有“deny”这类保留字。
+    """
+    repository = open_repository(settings)
     try:
-        store.register([account], recover=False)
         if args.access_list:
-            entries = []
-            for row in store.list_access_overrides(account_id):
-                binding = role_binding(row["grant_json"])
-                scope_name = "direct" if row["scope"] == "user" else "group"
-                entries.append({"scope": scope_name, "id": row["external_id"], "role": binding.role})
-            print(json.dumps(entries, ensure_ascii=False, indent=2))
-        elif args.access_set:
-            store.set_access_override(account_id, scope, change[2], binding)
-            print("已保存权限例外。")
-        elif store.clear_access_override(account_id, scope, change[2]):
-            print("已移除权限例外，将按 YAML 中的规则处理。")
+            print(json.dumps(repository.account_session_roles(args.access_list), ensure_ascii=False, indent=2))
+            return
+        change = args.access_set or args.access_clear
+        account_id, kind, external_id = change[:3]
+        if kind not in {"direct", "group"}:
+            raise ValueError("会话类型必须是 direct（私聊）或 group（群聊）")
+        chat_type = "single" if kind == "direct" else "group"
+        if args.access_set:
+            result = repository.set_chat_role(account_id, chat_type, external_id, change[3])
+            print(f"已保存：会话 {result['sessionId']} 使用角色 {result['roleCode']}。")
         else:
-            print("没有找到对应的数据库权限例外。")
+            repository.set_chat_role(account_id, chat_type, external_id, None)
+            print("已清除会话的角色覆盖，回落到账号默认角色。")
     finally:
-        store.close()
+        repository.close()
 
 
-def access_assignment(account: Account, profile: str) -> RoleBinding:
-    if profile == "deny":
-        return RoleBinding(role=None)
-    # "role:<name>" also reaches a role that is literally called deny.
-    role = profile.removeprefix("role:")
-    if role not in account.access.roles:
-        raise ValueError("请填写 access.roles 中已有的角色名，或 deny")
-    return RoleBinding(role=role)
+def check_config(repository: Repository) -> None:
+    accounts = repository.runtime_accounts()  # 解密各启用账号的 Secret：密钥不符时这里就会报错。
+    enabled = [account for account in accounts if account.enabled]
+    print(f"配置有效：共 {len(accounts)} 个账号，启用 {len(enabled)} 个。")
+    if not repository.has_ready_reviewer(enabled):
+        print("意图审核尚未就绪：启用中的 Bot 都还没有可用的审核器，启动后请先在管理台完成配置。")
+
+
+def prepare(repository: Repository, settings: Settings) -> Runtime:
+    """启动桥接前的两项检查：至少一个启用的 Bot，以及其中至少一个 Bot 的消息能交给可用的意图审核器。"""
+    runtime = repository.runtime(settings)
+    if not repository.has_ready_reviewer([account for account in runtime.accounts if account.enabled]):
+        raise ValueError("请先完成意图审核配置：至少给一个启用的 Bot 指定可用的审核器（已填写 API Key 的模型接入和提示词）。")
+    return runtime
 
 
 def shutdown_event() -> asyncio.Event:
@@ -93,7 +97,7 @@ def shutdown_event() -> asyncio.Event:
     return stopping
 
 
-async def discover(account: Account, secret: str):
+async def discover(account, secret: str):
     stopping = shutdown_event()
 
     def report(message: InboundMessage):
@@ -114,85 +118,88 @@ async def discover(account: Account, secret: str):
         connection.cancel()
 
 
-def classifier_client(config, key):
-    return httpx.AsyncClient(base_url=config.classifier.base_url.rstrip("/") + "/",
-                             headers={"Authorization": f"Bearer {key}"}, timeout=config.classifier.timeout,
-                             follow_redirects=False, trust_env=False)
-
-
-def opencode_client(config):
-    secret_names = {account.secret_env_name.upper() for account in config.accounts if account.secret_env_name}
-    secret_names.add(config.classifier.key_env.upper())
-    cli_env = {name: value for name, value in os.environ.items() if name.upper() not in secret_names}
-    return OpenCode(cli=config.opencode.cli, timeout=config.opencode.timeout, cli_env=cli_env)
+def opencode_client(settings: Settings) -> OpenCode:
+    # 桥接自己的凭据都在状态库里、不在环境变量中：OpenCode CLI 子进程直接继承当前环境。
+    return OpenCode(cli=settings.opencode.cli, timeout=settings.opencode.timeout)
 
 
 @asynccontextmanager
-async def bridge_runtime(config, store, key, secrets):
-    async with classifier_client(config, key) as client:
-        password = config.admin.password.get_secret_value() if config.admin.password else ""
-        reviewer = Reviewer(client, config.classifier, store, credentials=(password, *secrets.values()))
-        bridge = Bridge(config, store, reviewer, opencode_client(config))
-        channels = {account.id: WeCom(account, secrets[account.id], bridge.receive)
-                    for account in bridge.accounts.values()}
-        yield bridge, channels
+async def bridge_runtime(runtime: Runtime, store: Store, repository: Repository):
+    # 审核器、模型接入、提示词与超时在每次审核开始时按这条消息所属的会话从状态库读快照（见 Reviewer）；
+    # 管理密码和各 Bot 的 Secret 列入审核记录的脱敏清单。
+    password = runtime.settings.admin.password.get_secret_value() if runtime.settings.admin.password else ""
+    reviewer = Reviewer(store=store, message_loader=repository.review_snapshot,
+                        credentials=(password, *runtime.secrets.values()))
+    bridge = Bridge(runtime, store, reviewer, opencode_client(runtime.settings))
+    channels = {account.id: WeCom(account, runtime.secrets[account.id], bridge.receive)
+                for account in bridge.accounts.values()}
+    yield bridge, channels
 
 
-async def run(config, store, key, secrets):
+async def run(runtime: Runtime, store: Store, repository: Repository):
     stopping = shutdown_event()
-    async with bridge_runtime(config, store, key, secrets) as (bridge, channels):
+    async with bridge_runtime(runtime, store, repository) as (bridge, channels):
         await bridge.run(channels, stopping)
 
 
 def main():
     parser = argparse.ArgumentParser(description="何不问智械 Why Not Ask Bot：企微多账号 OpenCode 桥接")
     parser.add_argument("--home", help=f"应用目录，优先于 {HOME_ENV}（旧变量 {LEGACY_HOME_ENV} 仍可识别），默认 ~/.wnab")
-    parser.add_argument("--config", type=Path, help="配置文件，默认使用应用目录下的 config/accounts.yaml")
+    parser.add_argument("--config", type=Path, help="启动配置文件，默认使用应用目录下的 config/settings.yaml")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check-config", action="store_true", help="仅校验配置，不要求环境变量或建立连接")
-    mode.add_argument("--discover", metavar="ACCOUNT_ID", help="连接指定企微 Bot，只显示测试消息的用户和群 ID")
-    mode.add_argument("--access-list", metavar="ACCOUNT", help="查看账号在 SQLite 中的权限例外")
+    mode.add_argument("--check-config", action="store_true", help="仅校验启动配置与状态库里的配置，不建立连接")
+    mode.add_argument("--discover", metavar="ACCOUNT", help="连接指定企微 Bot，只显示测试消息的用户和群 ID")
+    mode.add_argument("--access-list", metavar="ACCOUNT", help="查看账号下已指定角色覆盖的会话")
     mode.add_argument("--access-set", nargs=4, metavar=("ACCOUNT", "SCOPE", "ID", "ROLE"),
-                      help="给 direct（私聊）或 group（群聊）绑定角色，或用 deny 禁用")
-    mode.add_argument("--access-clear", nargs=3, metavar=("ACCOUNT", "SCOPE", "ID"), help="移除指定权限例外")
+                      help="给 direct（私聊）或 group（群聊）会话指定角色；会话尚未出现时也可以先指定")
+    mode.add_argument("--access-clear", nargs=3, metavar=("ACCOUNT", "SCOPE", "ID"), help="清除会话的角色覆盖")
+    mode.add_argument("--generate-key", action="store_true", help="生成一把新的 encryption_key 并退出")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     os.umask(0o077)
     try:
-        home = resolve_home(args.home)
-        path = args.config or home / "config" / "accounts.yaml"
-        manage = args.access_list is not None or args.access_set is not None or args.access_clear is not None
-        config = load_config(path.expanduser(), home=home, connection_only=manage or args.discover is not None)
-        if manage:
-            manage_access(config, args)
+        if args.generate_key:
+            print(generate_key())
             return 0
-        enabled = [account for account in config.accounts if account.enabled]
+        home = resolve_home(args.home)
+        path = args.config or home / "config" / "settings.yaml"
+        manage = args.access_list is not None or args.access_set is not None or args.access_clear is not None
+        # load_settings 的校验错误只含字段与说明，不回显输入值（里面有管理密码和加密密钥）。
+        settings = load_settings(path.expanduser(), home=home)
+        if manage:
+            manage_access(settings, args)
+            return 0
         if args.check_config:
-            print(f"配置有效：共 {len(config.accounts)} 个账号，启用 {len(enabled)} 个。")
+            repository = open_repository(settings)
+            try:
+                check_config(repository)
+            finally:
+                repository.close()
             return 0
         if args.discover:
-            account = next((account for account in config.accounts if account.id == args.discover), None)
+            repository = open_repository(settings)
+            try:
+                accounts = repository.runtime_accounts()
+            finally:
+                repository.close()
+            account = next((item for item in accounts if item.id == args.discover), None)
             if account is None:
-                raise ValueError("--discover 需要填写 accounts 中的 id，例如 wecom-a")
-            secret = account.read_bot_secret()
-            with state_lock(config.home):
-                asyncio.run(discover(account, secret))
+                raise ValueError("--discover 需要填写已配置的账号 code")
+            with state_lock(settings.home):
+                asyncio.run(discover(account, account.read_bot_secret()))
             return 0
-        if not enabled:
-            raise ValueError("没有启用的账号；请检查配置")
-        key = config.classifier.read_api_key()
-        secrets = {account.id: account.read_bot_secret() for account in enabled}
-        with state_lock(config.home) as state:
+        with state_lock(settings.home) as state:
             store = Store(state / "bridge.sqlite")
             try:
-                store.register(config.accounts)
-                asyncio.run(run(config, store, key, secrets))
+                # 桥接进程自己的状态库连接：挂上配置仓储后，权限与审核配置每次使用都从这里即时读取。
+                repository = Repository(store, Vault(settings.encryption_key.get_secret_value()),
+                                        root=settings.root, app_home=settings.home).attach()
+                runtime = prepare(repository, settings)
+                # 与管理台启动一致：恢复上次运行遗留的状态，并按当前权限重算排队任务的路径预约。
+                store.register(runtime.accounts)
+                asyncio.run(run(runtime, store, repository))
             finally:
                 store.close()
-    except ValidationError as error:
-        for item in error.errors(include_input=False, include_context=False, include_url=False):
-            log.error("配置错误 %s: %s", ".".join(map(str, item["loc"])), item["msg"])
-        return 2
     except (ValueError, OSError, sqlite3.Error) as error:
         log.error("启动失败: %s", error)
         return 2

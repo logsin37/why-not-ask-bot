@@ -13,9 +13,10 @@ from . import attachments
 from .attachments import AttachmentRejected
 from .domain import TASK_STATES, Account, InboundMessage, RoleBinding
 from .identity import ImProfile
-from .policy import ResourceDecision
+from .policy import ResourceDecision, current_access
 from .schedule import (
-    dispatch_scope_current, first_conflict, parallel_paths as resource_parallel_paths, stored_decision, stored_message,
+    current_decision, dispatch_scope_current, first_conflict, parallel_paths as resource_parallel_paths,
+    stored_message,
 )
 
 log = logging.getLogger(__name__)
@@ -55,7 +56,8 @@ CREATE TABLE IF NOT EXISTS review_calls (
     model TEXT NOT NULL, prompt_sha256 TEXT NOT NULL, request_options TEXT NOT NULL,
     started REAL NOT NULL, elapsed_ms INTEGER, http_status INTEGER,
     finish_reason TEXT, usage_json TEXT, reason_code TEXT, response_json TEXT,
-    outcome TEXT NOT NULL CHECK(outcome IN ('started', 'allow', 'block', 'error'))
+    outcome TEXT NOT NULL CHECK(outcome IN ('started', 'allow', 'block', 'error')),
+    reviewer_code TEXT, reviewer_name TEXT
 );
 CREATE INDEX IF NOT EXISTS review_calls_inbox ON review_calls(inbox_seq, id);
 CREATE TABLE IF NOT EXISTS review_payloads (
@@ -261,18 +263,27 @@ class Store:
         if "parallel_paths" not in {row[1] for row in self.db.execute("PRAGMA table_info(tasks)")}:
             with self.db:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN parallel_paths TEXT")
+        # 审核记录的审核器 code/name：早期建表没有这两列，重复启动时补上；已有记录保持为空。
+        for name in ("reviewer_code", "reviewer_name"):
+            if name not in {row[1] for row in self.db.execute("PRAGMA table_info(review_calls)")}:
+                with self.db:
+                    self.db.execute(f"ALTER TABLE review_calls ADD COLUMN {name} TEXT")
+        # 挂上配置仓储（Repository.attach）后配置存关系表、权限每次从状态库读取；未挂时沿用账号自带的 access。
+        self.repository = None
 
     def close(self):
         self.db.close()
 
     def register(self, accounts: list[Account], *, recover: bool = True):
         with self.db:
-            for account in accounts:
-                self.db.execute("INSERT INTO accounts VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
-                                (account.id, account.channel, account.bot_id))
-                stored = self.db.execute("SELECT channel, bot_id FROM accounts WHERE id=?", (account.id,)).fetchone()
-                if tuple(stored) != (account.channel, account.bot_id):
-                    raise ValueError(f"{account.id}: 更换机器人需使用新的 account_id")
+            if self.repository is None:
+                # 账号来自配置文件时在这里登记；状态库管理配置时账号行由配置接口维护，不再插入。
+                for account in accounts:
+                    self.db.execute("INSERT INTO accounts VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                                    (account.id, account.channel, account.bot_id))
+                    stored = self.db.execute("SELECT channel, bot_id FROM accounts WHERE id=?", (account.id,)).fetchone()
+                    if tuple(stored) != (account.channel, account.bot_id):
+                        raise ValueError(f"{account.id}: 更换机器人需使用新的 account_id")
             if recover:
                 self.db.execute("UPDATE outbox SET status='unconfirmed' WHERE status IN ('sending','stop_retry')")
                 self.db.execute("UPDATE tasks SET state='queued' WHERE state='running' AND submitted=0")
@@ -433,12 +444,15 @@ class Store:
     def intake_cancelled(self, seq: int) -> bool:
         return self.db.execute("SELECT reason IS 'cancelled' FROM inbox WHERE seq=?", (seq,)).fetchone()[0]
 
-    def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict, *, payload: dict) -> int:
+    def begin_review(self, inbox_seq: int | None, model: str, prompt_sha256: str, options: dict, *, payload: dict,
+                     reviewer_code: str | None = None, reviewer_name: str | None = None) -> int:
+        """开始一次审核并固定这次使用的审核器；之后改名或把会话改绑到别的审核器都不改这条记录。"""
         with self.db:
             result = self.db.execute("""
-                INSERT INTO review_calls(inbox_seq,model,prompt_sha256,request_options,started,outcome)
-                VALUES (?,?,?,?,?,'started')
-            """, (inbox_seq, model, prompt_sha256, json.dumps(options), time.time()))
+                INSERT INTO review_calls(inbox_seq,model,prompt_sha256,request_options,started,outcome,
+                                         reviewer_code,reviewer_name)
+                VALUES (?,?,?,?,?,'started',?,?)
+            """, (inbox_seq, model, prompt_sha256, json.dumps(options), time.time(), reviewer_code, reviewer_name))
             call_id = result.lastrowid
             self.db.execute("INSERT INTO review_payloads(review_id, request_json) VALUES (?,?)",
                             (call_id, json.dumps(payload, ensure_ascii=False)))
@@ -494,19 +508,26 @@ class Store:
             for step in steps:
                 self._inbound_step(seq, *step)
 
+    def register_chat(self, key: tuple[str, str, str]):
+        """会话行：已登记时沿用原 chat_key、session_id 与 owner，未登记时生成并写入；调用方负责事务。
+
+        chat_key、session_id 与 owner 的生成规则只在这里：受理任务（accept）与首条消息之前的角色指定
+        （Repository.set_chat_role）共用，同一个平台会话前后拿到的是同一行、同一个 session_id。
+        """
+        chat_key = hashlib.sha256(json.dumps(key, ensure_ascii=False).encode()).hexdigest()
+        self.db.execute("INSERT INTO chats VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING",
+                        (*key, chat_key, "ses" + uuid4().hex, uuid4().hex))
+        return self.chat(key)
+
     def accept(self, seq: int, message: InboundMessage, decision: ResourceDecision, model: str, parent_id: str | None,
                write_paths: list[str], target_scope: dict, *, images: list[str] | None = None,
                parallel_paths: list[str] | None = None):
-        chat_key = hashlib.sha256(json.dumps(message.chat, ensure_ascii=False).encode()).hexdigest()
         with self.db:
             row = self.db.execute("UPDATE inbox SET processed=1, reason='accepted' WHERE seq=? AND processed=0", (seq,))
             if not row.rowcount:
                 return None
             task_id = self._reserve_task(seq, message)
-            self.db.execute("""
-                INSERT INTO chats VALUES (?,?,?,?,?,?) ON CONFLICT(account_id,chat_type,chat_id) DO NOTHING
-            """, (*message.chat, chat_key, "ses" + uuid4().hex, uuid4().hex))
-            chat = self.chat(message.chat)
+            chat = self.register_chat(message.chat)
             self.db.execute("""
                 INSERT INTO tasks(seq,id,account_id,chat_type,chat_id,sender_id,decision,model,prompt_id,session_id,parent_id,request_text,target_scope,write_paths,parallel_paths)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -549,6 +570,14 @@ class Store:
                 ON CONFLICT(session_id) DO UPDATE SET directory=excluded.directory WHERE directory<>excluded.directory
             """, (session_id, str(directory)))
 
+    def workspace_directory(self, session_id: str) -> Path | None:
+        """会话首次执行时记下的工作目录；没有记录或记录不是绝对路径时返回 None。"""
+        row = self.db.execute("SELECT directory FROM session_workspaces WHERE session_id=?", (session_id,)).fetchone()
+        if row is None or not isinstance(row["directory"], str):
+            return None
+        path = Path(row["directory"])
+        return path if path.is_absolute() else None
+
     def task_for(self, message: InboundMessage, task_id: str, *, delegate: bool = False, by_message: bool = False):
         field = "i.message_id" if by_message else "t.id"
         return self.db.execute(f"""
@@ -579,15 +608,19 @@ class Store:
                 account = by_id.get(task["account_id"])
                 if account is None:
                     continue
-                message, decision = stored_message(task), stored_decision(task)
+                message = stored_message(task)
+                # 权限取自同一份快照（状态库管理配置时账号自带的 access 是空的）；历史快照里的
+                # skill-<Skill ID> 先对应到现行目录里的资源，再按同一判定重算预约。
+                access = None if message is None else current_access(account, message, self)
+                decision = None if access is None else current_decision(account, message, task, self, access=access)
                 if message is None:
                     reason = "invalid_payload"
                 elif decision is None:
                     reason = "invalid_decision"
-                elif not dispatch_scope_current(account, message, task, decision, self):
+                elif not dispatch_scope_current(account, message, task, decision, self, access=access):
                     reason = "scope_changed_or_invalid"
                 else:
-                    paths = resource_parallel_paths(account, decision)
+                    paths = resource_parallel_paths(account, decision, access=access)
                     self.db.execute("UPDATE tasks SET parallel_paths=? WHERE id=? AND state='queued'",
                                     (json.dumps(paths, ensure_ascii=False), task["id"]))
                     continue

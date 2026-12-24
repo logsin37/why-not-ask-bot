@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 import struct
 import subprocess
@@ -14,102 +15,66 @@ from aiohttp.test_utils import TestClient, TestServer
 from pydantic import ValidationError
 
 from bridge import admin
+from bridge import config_models as inputs
 from bridge.config import AdminConfig
 from bridge.main import state_directory, state_lock
-from bridge.review import DEFAULT_REVIEW_PROMPT, REVIEW_PROTOCOL
 from bridge.store import Store
 from start import manager_url
+import support
 
 
 def test_web_token_auth_read_only_config_and_pagination(tmp_path):
     async def scenario():
-        manager = admin.Manager(tmp_path.resolve())
-        raw = {
-            "accounts": [{"id": "wecom-demo", "bot_id": "test-bot", "secret": "test-bot-secret", "enabled": True,
-                          "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}},
-                         {"id": "wecom-disabled", "bot_id": "another-bot", "secret_env": "legacy-secret",
-                          "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
-            "classifier": {"api_key": "test-classifier-key"},
-        }
-        manager.path.write_text(json.dumps(raw), encoding="utf-8")
+        manager = support.manager_for(tmp_path)
+        repository = manager.repository()
+        support.seed(repository, code="wecom-demo", bot_id="test-bot", secret="test-bot-secret")
+        support.seed(repository, code="wecom-disabled", bot_id="another-bot", enabled=False)
+        support.review(repository, api_key="test-classifier-key")
         before = manager.path.read_bytes()
         headers = {"Authorization": "Bearer isolated-token"}
-        async with TestClient(TestServer(admin.application(manager, "isolated-token", AdminConfig()))) as browser:
-            paths = ("status", "dashboard", "bots", "reviewers", "reviews", "sessions", "system-settings", "record-filters",
-                     "scheduled-tasks")
+        async with TestClient(TestServer(admin.application(manager, "isolated-token", manager.settings))) as browser:
+            paths = ("status", "dashboard", "bots", "reviews", "sessions", "system-settings", "record-filters",
+                     "scheduled-tasks", "models", "prompts", "intent-reviewers", "accounts", "resources", "roles",
+                     "config-guide/human", "config-guide/ai")
             for path in paths:
                 assert (await browser.get("/api/" + path)).status == 401
                 assert (await browser.get("/api/" + path, headers={**headers, "Host": "example.test"})).status == 403
                 result = await browser.get("/api/" + path, headers=headers)
                 assert result.status == 200
                 text = await result.text()
-                assert not any(secret in text for secret in ("test-bot-secret", "test-classifier-key", "legacy-secret"))
+                assert not any(secret in text for secret in ("test-bot-secret", "test-classifier-key", support.TEST_KEY))
             settings = await (await browser.get("/api/system-settings", headers=headers)).json()
-            assert settings["config"]["classifier"]["has_key"]
-            assert settings["config"]["accounts"][0]["has_secret"]
+            assert settings["config"]["parallel_tasks"] == 4 and "encryption_key" not in settings["config"]
+            accounts = await (await browser.get("/api/accounts", headers=headers)).json()
+            assert accounts["total"] == 2 and accounts["items"][0]["hasSecret"] and "secret" not in accounts["items"][0]
+            models = await (await browser.get("/api/models", headers=headers)).json()
+            assert models["items"][0]["hasApiKey"] and "apiKey" not in models["items"][0]
             bots = await (await browser.get("/api/bots?page=2&page_size=1", headers=headers)).json()
             assert bots["total"] == 2 and bots["items"][0]["connection"] == "disabled"
             bot = await (await browser.get("/api/bots/wecom-demo", headers=headers)).json()
             assert bot["connection"] == "stopped" and "secret" not in bot
             for query in ("page=0", "page=-1", "page=1.5", "page_size=101", "outcome=invalid"):
                 assert (await browser.get("/api/reviews?" + query, headers=headers)).status == 400
-            for path in ("bots/missing", "reviewers/missing", "reviews/1", "sessions/missing", "scheduled-tasks/1"):
+            for path in ("bots/missing", "reviews/1", "sessions/missing", "scheduled-tasks/1",
+                         "accounts/missing", "models/missing", "roles/missing", "resources/missing", "prompts/missing",
+                         # 旧版只读接口已移除：回复风格不再读文件，审核器改由配置接口管理。
+                         "bots/wecom-demo/reply-style", "reviewers/default/prompt"):
                 assert (await browser.get("/api/" + path, headers=headers)).status == 404
-            for verb in ("save", "start", "stop", "exit", "login", "wecom", "classifier", "opencode"):
+            for verb in ("save", "start", "stop", "exit", "login", "wecom"):
                 assert (await browser.post("/api/" + verb, json={}, headers=headers)).status == 404
             assert (await browser.post("/api/bots", json={}, headers=headers)).status == 405
-            assert manager.path.read_bytes() == before
-            assert not (tmp_path / "state/bridge.sqlite").exists()
+            assert manager.path.read_bytes() == before  # 读接口不改启动配置
 
     asyncio.run(scenario())
-
-
-def test_markdown_preview_reads_only_configured_file_and_effective_prompt(tmp_path):
-    home = tmp_path.resolve()
-    manager = admin.Manager(home)
-    path = home / "style.md"
-    private = manager.path.with_name("private.md")
-    private.write_text("private data", encoding="utf-8")
-    raw = {"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot",
-                         "default_reply_style_markdown_path": str(path),
-                         "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}]}
-    manager.path.write_text(json.dumps(raw), encoding="utf-8")
-    token = {"Authorization": "Bearer preview-token"}
-    style = "/api/bots/wecom-a/reply-style"
-    prompt = "/api/reviewers/default/prompt"
-
-    async def scenario():
-        async with TestClient(TestServer(admin.application(manager, "preview-token", AdminConfig()))) as browser:
-            for route in (style, prompt):
-                assert (await browser.get(route)).status == 401
-            assert (await browser.get(style, headers=token)).status == 404
-            path.write_bytes(b"\xef\xbb\xbf# Style\r\n\r\n**Example**\r\n")
-            response = await browser.get(style, params={"path": str(private)}, headers=token)
-            assert await response.json() == {"path": path.as_posix(), "markdown": "# Style\r\n\r\n**Example**\r\n"}
-            path.write_bytes(b"\xff")
-            assert (await browser.get(style, headers=token)).status == 400
-
-            response = await browser.get(prompt, headers=token)
-            assert await response.json() == {"source": "builtin", "markdown": DEFAULT_REVIEW_PROMPT}
-            raw["classifier"] = {"prompt": "# Custom rules\n\n- First rule"}
-            manager.path.write_text(json.dumps(raw), encoding="utf-8")
-            response = await browser.get(prompt, headers=token)
-            assert await response.json() == {"source": "custom", "markdown": f"{REVIEW_PROTOCOL}\n\n{raw['classifier']['prompt']}"}
-            assert (await browser.get("/api/reviewers/unknown/prompt", headers=token)).status == 404
-
-    asyncio.run(scenario())
-
 
 def test_web_basic_auth_protects_page_and_api(tmp_path):
-    manager = admin.Manager(tmp_path.resolve())
     password = "fixture-password:with-colon"
     auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
-    raw = {"admin": {"port": 8765, "username": "bridge-user", "password": password,
-                     "public_origin": "https://bridge.example.test:8443"}, "accounts": []}
-    manager.path.write_text(json.dumps(raw), encoding="utf-8")
+    manager = support.manager_for(tmp_path, admin={
+        "port": 8765, "username": "bridge-user", "password": password, "public_origin": "https://bridge.example.test:8443"})
 
     async def scenario():
-        app = admin.application(manager, "unused-token", manager.validate_config(manager.raw()).admin)
+        app = admin.application(manager, "unused-token", manager.settings)
         async with TestClient(TestServer(app)) as browser:
             for path in ("/", "/assets/anything.js", "/api/status", "/api/system-settings", "/unknown"):
                 challenge = await browser.get(path)
@@ -140,10 +105,11 @@ def test_web_basic_auth_protects_page_and_api(tmp_path):
             assert (await browser.get("/api/status", headers={
                 **auth_header, "Host": "other.example.test", "X-Forwarded-Host": proxy_headers["Host"],
             })).status == 403
-            for route in ("/bots", "/reviewers", "/reviews", "/sessions", "/system-settings", "/scheduled-tasks"):
+            for route in ("/bots", "/reviews", "/sessions", "/system-settings", "/scheduled-tasks"):
                 assert (await browser.get(route, headers=auth_header)).status == 200
-            # 旧版顶级 /settings 已并入系统管理，不再提供，也不会落到别的页面。
+            # 旧版顶级 /settings 已并入系统管理，不再提供，也不会落到别的页面；/reviewers 页面路由随旧只读接口一并移除。
             assert (await browser.get("/settings", headers=auth_header)).status == 404
+            assert (await browser.get("/reviewers", headers=auth_header)).status == 404
             for url in re.findall(r'(?:src|href)="(/assets/[^\"]+)"', await page.text()):
                 assert (await browser.get(url)).status == 401
                 asset = await browser.get(url, headers=auth_header)
@@ -160,15 +126,13 @@ def test_web_basic_auth_protects_page_and_api(tmp_path):
 
 
 def test_logo_route_serves_published_sizes_behind_basic_auth(tmp_path):
-    manager = admin.Manager(tmp_path.resolve())
     password = "fixture-password"
     auth_header = {"Authorization": encode_basic_auth("bridge-user", password)}
-    raw = {"admin": {"port": 8765, "username": "bridge-user", "password": password,
-                     "public_origin": "https://bridge.example.test:8443"}, "accounts": []}
-    manager.path.write_text(json.dumps(raw), encoding="utf-8")
+    manager = support.manager_for(tmp_path, admin={
+        "port": 8765, "username": "bridge-user", "password": password, "public_origin": "https://bridge.example.test:8443"})
 
     async def scenario():
-        app = admin.application(manager, "unused-token", manager.validate_config(manager.raw()).admin)
+        app = admin.application(manager, "unused-token", manager.settings)
         async with TestClient(TestServer(app)) as browser:
             challenge = await browser.get("/logo-32.png")
             assert challenge.status == 401 and challenge.headers["WWW-Authenticate"] == admin.BASIC_CHALLENGE
@@ -210,13 +174,15 @@ def test_state_lock_excludes_second_instance(tmp_path):
 
 def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path):
     async def scenario():
-        manager = admin.Manager(tmp_path.resolve())
-        state = tmp_path / "state"
-        state.mkdir()
+        home = tmp_path.resolve()
+        manager = admin.Manager(home)
+        manager.settings = support.settings_for(home)
+        state = home / "state"
+        state.mkdir(mode=0o700)
         path = state / "bridge.sqlite"
         path.write_bytes(b"corrupted-state-fixture")
-        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
-            for route in ("dashboard", "reviews", "inbound", "sessions", "scheduled-tasks"):
+        async with TestClient(TestServer(admin.application(manager, "fixture-token", manager.settings))) as browser:
+            for route in ("dashboard", "reviews", "inbound", "sessions", "scheduled-tasks", "models", "accounts"):
                 result = await browser.get("/api/" + route, headers={"Authorization": "Bearer fixture-token"})
                 assert result.status == 500
                 assert "DatabaseError" in (await result.json())["error"]
@@ -227,15 +193,11 @@ def test_read_only_database_failure_is_visible_without_exposing_details(tmp_path
 
 def test_record_api_routes_return_historical_details_and_filters(tmp_path):
     home = tmp_path.resolve()
-    manager = admin.Manager(home)
-    manager.path.write_text(json.dumps({
-        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
-                      "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
-        "classifier": {"model": "historical-model", "api_key": "fixture-key"},
-    }), encoding="utf-8")
-    config = manager.validate_config(manager.raw())
+    manager = support.manager_for(home)
+    repository = manager.repository()
+    support.seed(repository)
+    support.review(repository)
     with closing(Store(state_directory(home) / "bridge.sqlite")) as store, store.db:
-        store.register(config.accounts)
         now = 1_800_000_000.0
         store.db.execute("INSERT INTO inbox(seq,account_id,message_id,chat_type,chat_id,payload,received) VALUES (1,?,?,?,?,?,?)",
                          ("wecom-a", "fixture-message", "single", "fixture-user", '{"text":"private payload"}', now))
@@ -261,17 +223,22 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
 
     async def scenario():
         headers = {"Authorization": "Bearer fixture-token"}
-        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
-            latest = await (await browser.get("/api/reviewers/default", headers=headers)).json()
-            assert latest["model"] == "historical-model" and latest["last_call"]["model"] == "historical-model"
+        async with support.client(manager) as browser:
             options = await (await browser.get("/api/record-filters", headers=headers)).json()
-            assert options == {"accounts": [{"id": "wecom-a", "channel": "wecom"}], "models": ["historical-model"]}
+            assert options == {"accounts": [{"id": "wecom-a", "channel": "wecom"}], "reviewers": []}
 
-            reviews = await (await browser.get("/api/reviews?model=historical-model", headers=headers)).json()
+            # 升级前写入的审核记录没有记下审核器：列表里两项为空，也不提供按它筛选的选项。
+            reviews = await (await browser.get("/api/reviews", headers=headers)).json()
             assert reviews["total"] == 1 and reviews["items"][0]["account_id"] == "wecom-a"
+            assert reviews["items"][0]["reviewer_code"] is None and reviews["items"][0]["reviewer_name"] is None
+            assert "model" not in reviews["items"][0]
+            filtered = await (await browser.get("/api/reviews?reviewer_code=historical", headers=headers)).json()
+            assert filtered["total"] == 0
             detail = await (await browser.get("/api/reviews/1", headers=headers)).json()
             assert detail["response"] == {"verdict": "allow", "reason_code": "safe"}
             assert detail["usage"] == {"total_tokens": 8}
+            # 模型接入留在单条的技术详情里。
+            assert detail["model"] == "historical-model" and detail["request_options"]["model"] == "historical-model"
 
             inbound = await (await browser.get("/api/inbound?status=error&account_id=wecom-a", headers=headers)).json()
             assert inbound["total"] == 1
@@ -290,12 +257,15 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
             assert session["tasks"]["items"][0]["id"] == "t-fixture"
             assert session["tasks"]["items"][0]["deliveries"] == [{"kind": "final", "status": "failed"}]
 
-            payloads = [detail, session, latest, options, inbound,
-                        await (await browser.get("/api/system-settings", headers=headers)).json()]
+            payloads = [detail, session, options, inbound,
+                        await (await browser.get("/api/system-settings", headers=headers)).json(),
+                        await (await browser.get("/api/accounts", headers=headers)).json(),
+                        await (await browser.get("/api/models", headers=headers)).json()]
             for payload in payloads:
                 encoded = json.dumps(payload)
                 for secret in ("fixture-secret", "fixture-key", "PRIVATE_OWNER", "PRIVATE_OUTBOX", "PRIVATE_REPLY",
-                               "PRIVATE_USAGE", "PRIVATE_RESPONSE", "private payload", "private-sender", "private-prompt"):
+                               "PRIVATE_USAGE", "PRIVATE_RESPONSE", "private payload", "private-sender", "private-prompt",
+                               support.TEST_KEY):
                     assert secret not in encoded
             assert (await browser.get("/api/reviews/1", headers={"Authorization": "Bearer bad"})).status == 401
 
@@ -303,18 +273,13 @@ def test_record_api_routes_return_historical_details_and_filters(tmp_path):
 
 
 def test_inbound_api_task_command_filter_keeps_chat_type(tmp_path):
-    from test_admin_records import add_account, add_message
+    from test_admin_records import add_message
 
     home = tmp_path.resolve()
-    manager = admin.Manager(home)
-    manager.path.write_text(json.dumps({
-        "accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
-                      "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
-        "classifier": {"api_key": "fixture-key"},
-    }), encoding="utf-8")
+    manager = support.manager_for(home)
+    support.seed(manager.repository())
     db_path = state_directory(home) / "bridge.sqlite"
     with closing(Store(db_path)) as store, store.db:
-        add_account(store, "wecom-a")
         for seq, chat_type, chat_id, payload, reason in (
             (1, "group", "group-1", {"task_command": True, "text": "/任务 t-0000000000000001"}, "query"),
             (2, "single", "user-1", {"task_command": True, "text": "/结果 t-0000000000000001"}, "query"),
@@ -333,7 +298,7 @@ def test_inbound_api_task_command_filter_keeps_chat_type(tmp_path):
     headers = {"Authorization": "Bearer fixture-token"}
 
     async def scenario():
-        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
+        async with support.client(manager) as browser:
             commands = await (await browser.get("/api/inbound?type=task_command", headers=headers)).json()
             assert [item["seq"] for item in commands["items"]] == [2, 1]
             group = await (await browser.get(
@@ -365,13 +330,12 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
     async def scenario():
         monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode())
         monkeypatch.setattr(admin, "bridge_runtime", runtime)
-        manager = admin.Manager(tmp_path.resolve())
-        manager.path.write_text(json.dumps({"accounts": [{"id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
-                       "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"}}],
-                       "classifier": {"api_key": "fixture-key"},
-                       "opencode": {"default_model": "local/test"}}), encoding="utf-8")
+        manager = support.manager_for(tmp_path, opencode={"default_model": "local/test"})
+        repository = manager.repository()
+        support.seed(repository)
+        support.review(repository)
         await manager.resume()
-        assert manager.worker is None  # Saving never activates a Bot.
+        assert manager.worker is None  # 配置保存后不会自动激活 Bot。
         await manager.resume(start_bridge=True)
         assert manager.worker is not None
         assert (manager.home / "state/bridge.sqlite").is_file()
@@ -392,11 +356,101 @@ def test_worker_start_stop_and_resume_keep_config(tmp_path, monkeypatch):
 def test_data_root_defaults_to_home_and_can_be_set_independently(tmp_path):
     home = tmp_path / "app"
     work = tmp_path / "work"
+    assert support.settings_for(home).root == home
+    settings = support.settings_for(home, data_root=str(work))
+    assert settings.home == home and settings.root == work
+
+
+def test_config_pages_open_the_app_on_hard_refresh(tmp_path):
+    manager = support.manager_for(tmp_path)
+    headers = {"Authorization": "Bearer fixture-token"}
+
+    async def scenario():
+        async with support.client(manager) as browser:
+            # 配置页直接刷新地址栏：后端按页面路由返回应用，而不是 404。
+            for route in ("/models", "/prompts", "/intent-review", "/resources", "/roles", "/configuration-guide"):
+                response = await browser.get(route, headers=headers)
+                assert response.status == 200, route
+                assert "何不问智械" in await response.text()
+            assert (await browser.get("/accounts", headers=headers)).status == 404  # 没有这个页面路由
+            assert (await browser.get("/unknown", headers=headers)).status == 404
+
+    asyncio.run(scenario())
+
+
+def test_manager_initialize_opens_the_config_repository_at_startup(tmp_path, caplog):
+    home = tmp_path.resolve()
+    support.settings_for(home)  # 只准备启动配置文件：还不建状态库
     manager = admin.Manager(home)
-    assert manager.validate_config(manager.raw()).root == home
-    admin.atomic_write(manager.path, lambda file: file.write(f"accounts: []\ndata_root: {json.dumps(str(work))}\n"))
-    config = admin.load_config(manager.path, home=home)
-    assert config.home == home and config.root == work
+    assert manager.settings is None and not (home / "state").exists()
+    manager.initialize()  # 只启动管理台、还没打开任何页面：建库、迁移配置表和默认提示词都已就绪
+    assert manager.settings.source_path == manager.path and (home / "state" / "bridge.sqlite").is_file()
+    assert manager.repository().prompt("intent_review")["isDefault"]
+    manager.close()
+
+    # 状态库损坏时管理台照常启动：原因写日志，不抛出，配置接口在修复前返回错误。
+    broken_home = tmp_path / "broken"
+    broken = admin.Manager(broken_home)
+    broken_home.chmod(0o700)
+    broken.path.write_text(json.dumps({"encryption_key": support.TEST_KEY}), encoding="utf-8")
+    (broken_home / "state").mkdir(mode=0o700)
+    (broken_home / "state" / "bridge.sqlite").write_bytes(b"corrupted-state-fixture")
+    with caplog.at_level(logging.ERROR):
+        broken.initialize()
+    assert broken.settings is not None and broken._repository is None
+    assert "配置仓储未能初始化" in caplog.text and "DatabaseError" in caplog.text
+    assert (broken_home / "state" / "bridge.sqlite").read_bytes() == b"corrupted-state-fixture"
+
+
+def test_preflight_validates_saved_config_without_touching_the_worker(tmp_path, monkeypatch):
+    class OpenCode:
+        def __init__(self, models):
+            self.models = models
+
+        async def inspect(self):
+            return "2.5.1", self.models
+
+    @asynccontextmanager
+    async def runtime(*_):
+        yield Worker(), {}
+
+    class Worker:
+        async def run(self, channels, stopping):
+            await stopping.wait()
+
+    monkeypatch.setattr(admin, "bridge_runtime", runtime)
+    monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode([{"providerID": "local", "modelID": "test"}]))
+
+    async def scenario():
+        manager = support.manager_for(tmp_path, opencode={"default_model": "local/test"})
+        repository = manager.repository()
+        support.seed(repository)
+        # 意图审核未配置：预检失败，不启动 worker，也不改动运行状态和错误说明。
+        with pytest.raises(ValueError, match="意图审核"):
+            await manager.preflight()
+        assert manager.worker is None and manager.error == ""
+        support.review(repository)
+        runtime = await manager.preflight()
+        assert manager.worker is None  # 预检只验证当前保存的配置，不启动
+        assert [account.id for account in runtime.accounts] == ["wecom-a"] and set(runtime.secrets) == {"wecom-a"}
+        # 把预检得到的 Runtime 交给 start：不再读第二遍配置，预检之后保存的账号改动留给下一次启动。
+        repository.update_account("wecom-a", inputs.AccountUpdate(mention_prefix="@新名字"))
+        await manager.start(runtime)
+        assert manager.worker is not None and isinstance(manager.bridge, Worker)
+        await manager.stop()
+        assert manager.worker is None and manager.bridge is None
+        # 执行模型不在 OpenCode 提供的列表里：预检失败。
+        monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode([{"providerID": "local", "modelID": "other"}]))
+        with pytest.raises(ValueError, match="未提供所选执行模型"):
+            await manager.preflight()
+        assert manager.worker is None and manager.error == ""
+        # 不传 runtime 时 start 自己做预检。
+        monkeypatch.setattr(admin, "opencode_client", lambda _: OpenCode([{"providerID": "local", "modelID": "test"}]))
+        await manager.start()
+        assert manager.worker is not None
+        await manager.stop()
+
+    asyncio.run(scenario())
 
 
 def test_source_zip_contains_web_assets_and_no_runtime_files(tmp_path):

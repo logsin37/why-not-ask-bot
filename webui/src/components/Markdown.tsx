@@ -1,4 +1,4 @@
-import { Button, Flex, Modal, Result, Skeleton, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Flex, Modal, Result, Skeleton, Tooltip, Typography } from 'antd';
 import { EyeOutlined, ReloadOutlined } from '@ant-design/icons';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -10,7 +10,7 @@ import { useRequest } from '../hooks';
 const { Text } = Typography;
 
 /**
- * Read-only Markdown rendering for replies, prompts and style files.
+ * Read-only Markdown rendering for replies and prompts.
  *
  * Safety: raw HTML is skipped, images are never fetched (only their alt text is shown) and
  * links stay plain text, so a preview can never navigate or load a remote resource.
@@ -83,23 +83,6 @@ export function MarkdownBlock({
       )}
     </div>
   );
-}
-
-/** Monospace, copyable file path shown above a preview. */
-export function SourcePath({ path }: { path: string }) {
-  return (
-    <Space size={4} wrap>
-      <Text type="secondary">源文件</Text>
-      <Text className="mono" copyable={{ text: path }} style={{ wordBreak: 'break-all' }}>
-        {path}
-      </Text>
-    </Space>
-  );
-}
-
-/** Which prompt the backend actually resolved: the configured one or the built-in rules. */
-export function PromptSourceTag({ source }: { source: string }) {
-  return source === 'custom' ? <Tag color="blue">自定义提示词</Tag> : <Tag>内置安全规则</Tag>;
 }
 
 interface PreviewDocument {

@@ -1,4 +1,4 @@
-from os.path import relpath
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -18,35 +18,71 @@ class ResourceDecision(StrictModel):
     reason_code: Literal["configured", "classified", "complex"]
 
 
-def role_for(account: Account | None, message: InboundMessage, store: "Store | None" = None) -> Role | None:
-    if not account or not account.enabled or account.id != message.account_id:
+@dataclass(frozen=True)
+class Access:
+    """状态库管理配置时一次读出的权限快照：当前资源、角色（已剔除此刻不存在的资源）和该会话生效的角色。"""
+
+    resources: dict[str, PathResource | ToolResource | SkillResource | McpResource]
+    roles: dict[str, Role]
+    role: Role | None
+
+
+def current_access(account: Account, message: InboundMessage, store: "Store | None" = None):
+    """本次判定使用的权限来源。
+
+    状态库挂着配置仓储（配置存关系表）时每次读取即时生效的快照；否则沿用账号对象自带的 access，
+    即 YAML 配置格式的内存对象。
+    """
+    repository = getattr(store, "repository", None)
+    if repository is not None:
+        return repository.access(account.id, "user" if message.chat_type == "single" else "group", message.chat_id)
+    return account.access
+
+
+def _active(account: Account | None, message: InboundMessage) -> bool:
+    return bool(account) and account.enabled and account.id == message.account_id
+
+
+def role_for(account: Account | None, message: InboundMessage, store: "Store | None" = None, *,
+             access=None) -> Role | None:
+    if not _active(account, message):
         return None
-    access = account.access
     if message.chat_type == "single":
-        scope, bindings = "user", access.direct_roles
+        scope = "user"
     elif message.chat_type == "group":
-        scope, bindings = "group", access.group_roles
+        scope = "group"
     else:
         return None
+    current = access if access is not None else current_access(account, message, store)
+    if isinstance(current, Access):
+        return current.role
+    bindings = current.direct_roles if scope == "user" else current.group_roles
     binding = store.access_override(account.id, scope, message.chat_id) if store is not None else None
-    name = binding.role if binding is not None else bindings.get(message.chat_id, access.default_role)
-    return access.roles.get(name)
+    name = binding.role if binding is not None else bindings.get(message.chat_id, current.default_role)
+    return current.roles.get(name)
 
 
-def admitted(account: Account | None, message: InboundMessage, store: "Store") -> bool:
-    return role_for(account, message, store) is not None
+def admitted(account: Account | None, message: InboundMessage, store: "Store | None" = None, *, access=None) -> bool:
+    return role_for(account, message, store, access=access) is not None
 
 
 def permitted(account: Account, message: InboundMessage, decision: ResourceDecision,
-              store: "Store | None" = None) -> bool:
-    role = role_for(account, message, store)
+              store: "Store | None" = None, *, access=None) -> bool:
+    if not _active(account, message):
+        return False
+    current = access if access is not None else current_access(account, message, store)
+    role = role_for(account, message, store, access=current)
     requested = set(decision.resources)
     return (role is not None and len(requested) == len(decision.resources)
-            and requested.issubset(role.resources) and requested.issubset(account.access.resources))
+            and requested.issubset(role.resources) and requested.issubset(current.resources))
 
 
-def execution_scope(account: Account, message: InboundMessage, store: "Store") -> ResourceDecision | None:
-    role = role_for(account, message, store)
+def execution_scope(account: Account, message: InboundMessage, store: "Store | None" = None, *,
+                    access=None) -> ResourceDecision | None:
+    if not _active(account, message):
+        return None
+    current = access if access is not None else current_access(account, message, store)
+    role = role_for(account, message, store, access=current)
     if role is None:
         return None
     return ResourceDecision(resources=sorted(role.resources), reason_code="configured")
@@ -65,11 +101,11 @@ def identity_directories(account: Account) -> tuple[Path, ...]:
 def make_permissions(account: Account, decision: ResourceDecision, directory: Path,
                      artifacts: Path, temporary: Path, *, data_root: Path | None = None,
                      app_home: Path = DEFAULT_HOME, config_file: Path | None = None,
-                     context_file: Path | None = None, reply_style_file: Path | None = None,
-                     attach: str | None = None) -> list[dict]:
+                     context_file: Path | None = None, attach: str | None = None, access=None) -> list[dict]:
+    """access 是本次使用的权限来源（见 current_access）；省略时取账号自带的 access。"""
+    resources = (access if access is not None else account.access).resources
     rules = []
     context_paths = []
-    style_paths = []
     # 旧版 bridge-scope.json 可能留在会话目录：同样只读，不引导模型读取或改写。
     legacy = directory / LEGACY_SCOPE_FILE
     legacy_paths = (legacy.as_posix(), LEGACY_SCOPE_FILE)
@@ -100,7 +136,7 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
     add("read", "..", "deny")
     add("read", "../*", "deny")
     for key in decision.resources:
-        resource = account.access.resources[key]
+        resource = resources[key]
         if isinstance(resource, PathResource):
             path = Path(resource.path)
             allow_external(path)
@@ -124,12 +160,6 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
             raise ValueError(f"context_file 必须是会话工作目录根下的 {CONTEXT_FILE}")
         # OpenCode names the context relative to the session; keep both spellings read-only.
         context_paths.extend((context_file.as_posix(), context_file.relative_to(directory).as_posix()))
-    if reply_style_file is not None:
-        # 风格正文由桥接器读取并内联：不再放行读取，只保留对风格文件本身的改写拒绝。
-        style_paths.append(reply_style_file.as_posix())
-        if reply_style_file.drive.lower() == directory.drive.lower():
-            # OpenCode uses a path relative to the session inside its Git worktree.
-            style_paths.append(Path(relpath(reply_style_file, directory)).as_posix())
     for path in private_directories(data_root or app_home, app_home):
         for action in ("read", "edit", "apply_patch", "external_directory"):
             path_rules(action, path, "deny")
@@ -142,8 +172,8 @@ def make_permissions(account: Account, decision: ResourceDecision, directory: Pa
             path_rules(action, config_file, "deny")
     for path in context_paths:
         add("read", path)
-    # 会话目录可能落在可写资源范围内（如 workspace-files）：上下文文件、旧清单和风格文件的绝对、相对写法都拒绝改写。
-    for path in (*context_paths, *legacy_paths, *style_paths):
+    # 会话目录可能落在可写资源范围内（如 workspace-files）：上下文文件和旧清单的绝对、相对写法都拒绝改写。
+    for path in (*context_paths, *legacy_paths):
         for action in ("edit", "apply_patch"):
             add(action, path, "deny")
     add("shell", "rm *", "deny")

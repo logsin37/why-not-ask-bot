@@ -30,7 +30,7 @@ def build(output: Path) -> Path:
     project = metadata["project"]
     name = f"{project['name']}-v{project['version']}"
     files = [ROOT / name for name in ("start.py", "requirements.lock", "README.md", "AGENTS.md", "AI_INSTALL.md",
-                                         "LICENSE", "pyproject.toml", "config/accounts.example.yaml", "deploy/wnab.service",
+                                         "LICENSE", "pyproject.toml", "config/settings.example.yaml", "deploy/wnab.service",
                                          "webui/package.json", "webui/package-lock.json", "webui/tsconfig.json",
                                          "webui/vite.config.ts", "webui/index.html", "build_zip.py")]
     files.extend(sorted(path for path in (ROOT / "webui" / "src").rglob("*")

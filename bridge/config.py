@@ -166,13 +166,6 @@ class Config(StrictModel):
 
     @staticmethod
     def _validate_account(account: Account, root: Path, app_home: Path, code: Path, skills: Path):
-        if account.default_reply_style_markdown_path is not None:
-            path = absolute_path(account.default_reply_style_markdown_path)
-            if path.suffix.lower() not in {".md", ".markdown"}:
-                raise ValueError(f"{account.id}: 回复风格路径必须指向 Markdown 文件（.md 或 .markdown）")
-            if any(path.is_relative_to(private) for private in private_directories(root, app_home)):
-                raise ValueError(f"{account.id}: 回复风格文件不能放在桥接私有目录中")
-            account.default_reply_style_markdown_path = str(path)
         if account.wecom_identity is not None:
             # 授权目录含 CLI 凭据，不能落在桥接数据目录（会话工作区、状态）或应用目录内。
             configured = Path(account.wecom_identity.config_dir)

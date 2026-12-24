@@ -3,7 +3,7 @@ import { Alert, Card, Col, Empty, Flex, Row, Skeleton, Statistic, Table, Typogra
 import type { Columns } from '../types';
 import { useEffect, useState } from 'react';
 import { LoadError, PageHeader, UpdatedAt } from '../components/layout';
-import { OutcomeTag } from '../components/Tags';
+import { OutcomeTag, ReviewerCell } from '../components/Tags';
 import { TrendChart } from '../components/TrendChart';
 import { api } from '../api';
 import { formatDateTime, formatDuration, toCount } from '../format';
@@ -79,7 +79,13 @@ const ERROR_COLUMNS: Columns<ReviewRow> = [
   { title: '开始时间', dataIndex: 'started', render: (value: number) => formatDateTime(value) },
   { title: '渠道', dataIndex: 'channel', render: (value: string | null) => channelLabel(value) },
   { title: 'Bot', dataIndex: 'account_id', render: (value: string | null) => value || '—' },
-  { title: '模型', dataIndex: 'model', ellipsis: true, render: (value: string) => value || '—' },
+  // Who reviewed, as stored with the record; the model is only in the request detail.
+  {
+    title: '审核器',
+    dataIndex: 'reviewer_code',
+    ellipsis: true,
+    render: (_: unknown, row: ReviewRow) => <ReviewerCell code={row.reviewer_code} name={row.reviewer_name} />,
+  },
   { title: '结果', dataIndex: 'outcome', render: (value: string) => <OutcomeTag outcome={value} /> },
   { title: '原因', dataIndex: 'reason_code', render: (value: string | null) => reasonLabel(value) },
   { title: '耗时', dataIndex: 'elapsed_ms', align: 'end', render: (value: number | null) => formatDuration(value) },

@@ -1,0 +1,23 @@
+# 复制为应用目录下的 ~/.wnab/config/settings.yaml，填本机启动项。缩进用两个空格，路径用引号包起来，true / false 不加引号。
+# Bot、模型接入、提示词、意图审核、资源、角色和会话授权都在启动管理台后配置，
+# Bot Secret 与模型 API key 由管理台加密存储。
+
+# data_root: "~/bot-workspace" # 会话工作目录和产物；省略时跟随应用 home。
+
+parallel_tasks: 4 # 修改后须重启服务。同一会话仍按顺序执行。
+
+admin:
+  port: 0 # 0 使用随机本机端口；通过 FRP 转发时填固定端口，例如 8765。
+  username: "admin" # HTTP Basic 登录用户名。
+  password: null # 设置长随机密码后启用 HTTP Basic；null 保留本机令牌模式。
+  # public_origin: "https://bridge.example.com" # 经 HTTPS 反代时填写实际域名，需同时设置固定端口和密码。
+
+opencode:
+  cli: "opencode" # 可执行文件名或绝对路径。
+  default_model: "opencode/deepseek-v4.1-flash-free" # 新任务的默认执行模型，换成本机 OpenCode 实际提供的 provider/model[#variant]。
+  timeout: 900 # OpenCode 等待上限，单位为秒。
+
+# encryption_key: "" # 启动前填写。Base64 编码的 32 字节 AES-256-GCM 密钥，用于加密库中的 Bot Secret 和模型 API key。
+# 生成示例（任选一个 32 字节随机源的 Base64 结果）：
+#   python3 -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
+# 密钥丢失后无法解密已保存的凭据，请只备份在自己可控的位置。

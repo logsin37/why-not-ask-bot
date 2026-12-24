@@ -1,8 +1,12 @@
+import { PlusOutlined } from '@ant-design/icons';
 import { Alert, Button, Collapse, Descriptions, Divider, Empty, Flex, Pagination, Select, Space, Spin, Table, Typography } from 'antd';
 import type { SelectProps } from 'antd';
 import type { Columns } from '../types';
 import { useEffect, useState } from 'react';
 import { api } from '../api';
+import { ChatRoleDialog } from '../components/ChatRoleDialog';
+import { SessionReviewerEditor } from '../components/SessionReviewerEditor';
+import { SessionRoleEditor } from '../components/SessionRoleEditor';
 import { DetailDrawer, detailPlaceholder } from '../components/DetailDrawer';
 import { DESCRIPTION_STYLES } from '../components/ConfigView';
 import { LoadError, PageHeader, RecordLink, RefreshButton } from '../components/layout';
@@ -12,7 +16,7 @@ import { formatDateTime, isPlainObject, toCount } from '../format';
 import { DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, pageCount, readFilter, useDrawerSelection, useRequest } from '../hooks';
 import { CHAT_TYPE_LABELS, channelLabel, chatTypeLabel } from '../labels';
 import { tablePagination, usePaging } from '../pagination';
-import type { Delivery, Page, SessionDetail, SessionRow, SessionTask } from '../types';
+import type { ChatRoleResult, Delivery, Page, SessionDetail, SessionRow, SessionTask } from '../types';
 import { useRecordFilters } from '../useFilterOptions';
 
 const { Text } = Typography;
@@ -97,12 +101,15 @@ function SessionView({
   page,
   pageSize,
   onPageChange,
+  onSaved,
 }: {
   detail: SessionDetail;
   loading: boolean;
   page: number;
   pageSize: number;
   onPageChange: (page: number, pageSize: number) => void;
+  /** Re-reads the session after its role or reviewer changed. */
+  onSaved: () => void;
 }) {
   const tasks: Page<SessionTask> = isPlainObject(detail.tasks)
     ? (detail.tasks as unknown as Page<SessionTask>)
@@ -141,6 +148,8 @@ function SessionView({
           { key: 'activity', label: '最近活动', children: formatDateTime(detail.last_activity) },
         ]}
       />
+      <SessionRoleEditor sessionId={detail.session_id} onSaved={onSaved} />
+      <SessionReviewerEditor sessionId={detail.session_id} accountId={detail.account_id} onSaved={onSaved} />
       <Divider titlePlacement="left">
         任务 <Text type="secondary">共 {total} 条</Text>
       </Divider>
@@ -211,6 +220,7 @@ function SessionDetailBody({ sessionId }: { sessionId: string }) {
             setPage(nextPage);
           }
         }}
+        onSaved={state.reload}
       />
     </>
   );
@@ -227,6 +237,11 @@ export function SessionsPage() {
   );
   const filters = useRecordFilters();
   const drawer = useDrawerSelection<SessionRow>();
+  // The assignment dialog stays mounted after its first use so it closes with its animation.
+  const [dialogUsed, setDialogUsed] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  /** The session the last assignment mapped to; stays on screen until dismissed. */
+  const [assigned, setAssigned] = useState<ChatRoleResult | null>(null);
 
   useEffect(() => {
     const data: Page<SessionRow> | undefined = state.data;
@@ -243,9 +258,35 @@ export function SessionsPage() {
     <>
       <PageHeader
         title="会话记录"
-        description="每个企微私聊或群聊对应的持久会话，点击会话查看任务与投递结果。"
-        extra={<RefreshButton loading={state.loading} onClick={state.reload} />}
+        description="每个企微私聊或群聊对应的持久会话，点击会话查看任务与投递结果；会话角色和审核器可以单独指定，保存后即时生效。"
+        extra={
+          <>
+            <Button
+              icon={<PlusOutlined />}
+              onClick={() => {
+                setDialogUsed(true);
+                setDialogOpen(true);
+              }}
+            >
+              指定会话角色
+            </Button>
+            <RefreshButton loading={state.loading} onClick={state.reload} />
+          </>
+        }
       />
+      {assigned && (
+        <Alert
+          type="success"
+          showIcon
+          closable
+          style={{ marginBottom: 16 }}
+          message="已指定会话角色，即时生效"
+          description={`${chatTypeLabel(assigned.chatType)} ${assigned.chatId}（Bot ${assigned.accountId}）→ 角色 ${assigned.roleCode ?? '继承 Bot 默认角色'}${
+            assigned.sessionId ? `；会话标识 ${assigned.sessionId}` : ''
+          }`}
+          onClose={() => setAssigned(null)}
+        />
+      )}
       <Flex wrap gap="small" align="center" style={{ marginBottom: 16 }}>
         <Select
           aria-label="渠道"
@@ -304,9 +345,21 @@ export function SessionsPage() {
         onClose={drawer.close}
         title={current ? `${current.chat_name || chatTypeLabel(current.chat_type)} · ${current.account_id}` : '会话'}
         extra={current ? <ChatTypeTag chatType={current.chat_type} /> : undefined}
+        notice="会话记录为只读；会话角色和审核器可以单独指定，保存后即时生效。"
       >
         {current && <SessionDetailBody key={current.session_id} sessionId={current.session_id} />}
       </DetailDrawer>
+      {dialogUsed && (
+        <ChatRoleDialog
+          open={dialogOpen}
+          onClose={() => setDialogOpen(false)}
+          onSaved={(result) => {
+            // The chat now has a record, so it shows up in the list.
+            setAssigned(result);
+            state.reload();
+          }}
+        />
+      )}
     </>
   );
 }

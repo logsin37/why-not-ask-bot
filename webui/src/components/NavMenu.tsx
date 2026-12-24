@@ -1,15 +1,20 @@
 import {
+  ApiOutlined,
   AuditOutlined,
+  BookOutlined,
+  BranchesOutlined,
   DashboardOutlined,
+  FileTextOutlined,
+  FolderOutlined,
   HistoryOutlined,
   InboxOutlined,
   OrderedListOutlined,
   PaperClipOutlined,
   RobotOutlined,
-  SafetyCertificateOutlined,
   SettingOutlined,
   TeamOutlined,
   ToolOutlined,
+  UserSwitchOutlined,
   WechatWorkOutlined,
 } from '@ant-design/icons';
 import { Menu, Typography } from 'antd';
@@ -36,7 +41,6 @@ export const NAV_ITEMS: MenuProps['items'] = [
     label: 'Bot',
     children: [
       { key: '/bots', icon: <WechatWorkOutlined />, label: '机器人管理' },
-      { key: '/reviewers', icon: <SafetyCertificateOutlined />, label: '审核器管理' },
       { key: '/reviews', icon: <AuditOutlined />, label: '审核记录' },
       { key: '/inbound', icon: <InboxOutlined />, label: '消息入站记录' },
       { key: '/task-queue', icon: <OrderedListOutlined />, label: '任务队列' },
@@ -49,7 +53,14 @@ export const NAV_ITEMS: MenuProps['items'] = [
     key: 'system',
     icon: <SettingOutlined />,
     label: '系统管理',
+    // 配置项按首次配置的顺序排列：模型 → 提示词 → 意图审核器 → 资源 → 角色；Bot 与会话授权在各自的页面里。
     children: [
+      { key: '/configuration-guide', icon: <BookOutlined />, label: '配置指引' },
+      { key: '/models', icon: <ApiOutlined />, label: '模型对接' },
+      { key: '/prompts', icon: <FileTextOutlined />, label: '提示词' },
+      { key: '/intent-review', icon: <BranchesOutlined />, label: '意图审核器' },
+      { key: '/resources', icon: <FolderOutlined />, label: '资源' },
+      { key: '/roles', icon: <UserSwitchOutlined />, label: '角色' },
       { key: '/system-settings', icon: <ToolOutlined />, label: '系统设置' },
       { key: '/scheduled-tasks', icon: <HistoryOutlined />, label: '定时任务记录' },
     ],

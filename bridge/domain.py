@@ -106,7 +106,6 @@ class Account(StrictModel):
     enabled: bool = False
     external_tenant: str | None = None
     mention_prefix: Annotated[str, StringConstraints(min_length=2, max_length=128, pattern=r"^[@＠][^\r\n\x00]+$")] | None = None
-    default_reply_style_markdown_path: str | None = None
     access: AccessPolicy
     task_delegates: list[PlatformID] = Field(default_factory=list)
     user_names: dict[PlatformID, DisplayName] = Field(default_factory=dict)

@@ -8,13 +8,12 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import admin
 from bridge.admin_records import SCHEDULED_TASK_FIELDS, Records
-from bridge.config import AdminConfig
 from bridge.main import state_directory
 from bridge.store import SCHEDULED_DETAIL_MAX_BYTES, SCHEDULED_INTERRUPTED, SCHEDULED_TEXT_MAX, Store, scheduled_detail
+import support
 
 TOKEN = {"Authorization": "Bearer fixture-token"}
 BASE = 1_800_000_000.0
@@ -120,7 +119,7 @@ def test_records_list_newest_first_and_detail_decodes_json(store, tmp_path):
 
 def test_scheduled_task_api_and_system_pages(tmp_path):
     home = tmp_path.resolve()
-    manager = admin.Manager(home)
+    manager = support.manager_for(home)
     db_path = state_directory(home) / "bridge.sqlite"
     with closing(Store(db_path)) as store, store.db:
         # 全部用显式的开始时间控制顺序：按开始时间倒序为 运行中(未结束) → 2 → 1 → 0。
@@ -129,7 +128,7 @@ def test_scheduled_task_api_and_system_pages(tmp_path):
         add_run(store, "st-ffffffffffffffff", "attachment_cleanup", BASE + 100, status="running")
 
     async def scenario():
-        async with TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig()))) as browser:
+        async with support.client(manager) as browser:
             for route in ("/api/scheduled-tasks", f"/api/scheduled-tasks/{ids[0]}"):
                 assert (await browser.get(route)).status == 401
                 assert (await browser.get(route, headers={**TOKEN, "Host": "example.test"})).status == 403

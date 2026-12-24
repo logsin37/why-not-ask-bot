@@ -2,10 +2,8 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import re
 import sqlite3
-import stat
 import time
 from dataclasses import replace
 from datetime import datetime, time as datetime_time, timedelta
@@ -13,14 +11,18 @@ from pathlib import Path
 
 from . import attachments
 from .attach import AttachmentServer
-from .config import Config
+from .config import Config, private_directories
 from .domain import TASK_STATES, DeliveryRejected, InboundMessage, NotSent, PathResource, ToolResource
 from .identity import IdentityError, MAX_TEXT, WeComCLI, select_profile
 from .media import ImageDownloadTimeout, ImageError, ImageSizeError, download_images
 from .opencode import OpenCodeError, OpenCodeInterrupted, OpenCodePromptMissing, OpenCodeUncertain
-from .policy import ResourceDecision, admitted, execution_scope, identity_directories, make_permissions, permitted
-from .schedule import dispatch_scope_current, parallel_paths, scope_current, stored_decision, stored_message, target_scope
-from .scope import CONTEXT_FILE, context_path, modified_at, publish
+from .policy import (
+    ResourceDecision, admitted, current_access, execution_scope, make_permissions, permitted,
+)
+from .schedule import (
+    current_decision, dispatch_scope_current, parallel_paths, scope_current, stored_message, target_scope,
+)
+from .scope import CONTEXT_FILE, context_path, publish
 from .store import COMMAND_EXECUTED, Store
 
 log = logging.getLogger(__name__)
@@ -69,78 +71,20 @@ def short_reply(text: str, task_id: str | None = None) -> str:
     return text.encode()[:MAX_REPLY_BYTES - len(suffix.encode())].decode(errors="ignore") + suffix
 
 
-def write_paths(account, decision: ResourceDecision) -> list[str]:
-    resources = [account.access.resources[key] for key in decision.resources]
+def write_paths(account, decision: ResourceDecision, *, access=None) -> list[str]:
+    resources = [(access if access is not None else account.access).resources[key] for key in decision.resources]
     # Readers must not share a working tree while a Shell task switches its branch.
     paths = {resource.path for resource in resources if isinstance(resource, PathResource)}
     paths.update(resource.workdir for resource in resources if isinstance(resource, ToolResource) and resource.workdir)
     return sorted(paths)
 
 
-def reply_style_metadata(value: str | None) -> dict[str, str] | None:
-    if value is None:
-        return None
-    path = Path(value)
-    try:
-        if path.resolve(strict=True) != path:
-            log.warning("回复风格文件路径已变更，忽略：%s", path)
-            return None
-        info = path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except (OSError, RuntimeError):
-        log.warning("无法检查回复风格文件，忽略：%s", path, exc_info=True)
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        return None
-    return {"path": path.as_posix(), "modified_at": modified_at(info)}
-
-
-STYLE_MAX_BYTES = 1024 * 1024  # 与管理台预览一致；超过时不内联，用默认口吻。
 DEFAULT_REPLY_STYLE = "未指定回复风格，用默认口吻，忽略历史消息中的账号风格配置。"
 CONTEXT_HINT = "当前会话上下文缺少context文件完整信息或context文件版本变更时需read读取"
 IMAGE_DATA_URL = re.compile(r"data:(image/[a-z]+);base64")
 IMAGE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
 RESOURCE_LABELS = {"kind": "类型", "description": "说明", "path": "路径", "modes": "权限", "action": "动作",
                    "pattern": "匹配", "workdir": "工作目录", "skill": "Skill"}
-
-
-def reply_style_body(value: str | None, forbidden: tuple[Path, ...] = ()) -> str | None:
-    """按管理台预览同样的安全读取取出回复风格正文；未配置、失效、过大、空白或位于禁止内联的位置时返回 None。
-
-    forbidden 是桥接配置文件和各 Bot 的企微 CLI 授权目录：这些文件含凭据，不得内联进会话上下文。
-    """
-    metadata = reply_style_metadata(value)
-    if metadata is None:
-        return None
-    path = Path(metadata["path"])
-    if any(path == base or path.is_relative_to(base) for base in forbidden):
-        log.warning("回复风格文件不能是桥接配置文件或企微 CLI 授权目录内的文件，不内联：%s", path)
-        return None
-
-    def open_file(name, flags):
-        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-
-    try:
-        with open(path, "rb", opener=open_file) as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path or not os.path.samestat(info, path.lstat()):
-                return None
-            content = handle.read(STYLE_MAX_BYTES + 1)
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except (OSError, RuntimeError):
-        log.warning("无法读取回复风格文件，忽略：%s", path, exc_info=True)
-        return None
-    if len(content) > STYLE_MAX_BYTES:
-        log.warning("回复风格文件超过 %d 字节，不内联：%s", STYLE_MAX_BYTES, path)
-        return None
-    try:
-        body = content.decode("utf-8-sig")
-    except UnicodeError:
-        log.warning("回复风格文件不是有效的 UTF-8，忽略：%s", path)
-        return None
-    return body if body.strip() else None
 
 
 def fenced(body: str) -> str:
@@ -317,10 +261,11 @@ class Bridge:
         self.attach = AttachmentServer(config.home, store, self.task_artifacts)
 
     def task_artifacts(self, task_id: str) -> Path:
-        task = self.store.db.execute("SELECT account_id, chat_type, chat_id FROM tasks WHERE id=?",
+        task = self.store.db.execute("SELECT account_id, chat_type, chat_id, session_id FROM tasks WHERE id=?",
                                      (task_id,)).fetchone()
         chat = self.store.chat((task["account_id"], task["chat_type"], task["chat_id"]))
-        return session_workspace(self.root, task["account_id"], chat["chat_key"]) / "tasks" / task_id / "artifacts"
+        directory = self.session_directory(task["session_id"], task["account_id"], chat["chat_key"])
+        return directory / "tasks" / task_id / "artifacts"
 
     def attach_manifest(self, task_id: str) -> Path:
         """本任务的附件清单：Agent 把待登记的相对路径写在这里。"""
@@ -563,13 +508,15 @@ class Bridge:
             return
         self.store.inbound_step(seq, "review", "success")
         self.store.inbound_step(seq, "dispatch", "running")
-        scope = execution_scope(account, message, self.store)
+        # 范围、路径预约和之后下发的规则取自同一份权限快照，避免配置恰好在中间改动时彼此不一致。
+        access = current_access(account, message, self.store)
+        scope = execution_scope(account, message, self.store, access=access)
         if scope is None:
             self.store.close_inbox(seq, "identity_denied", failure=("dispatch", "rejected", "access_denied"))
             return
         self.store.accept(seq, message, scope, self.config.opencode.default_model, parent["id"] if parent else None,
-                          write_paths(account, scope), target_scope(account, scope), images=images,
-                          parallel_paths=parallel_paths(account, scope))
+                          write_paths(account, scope, access=access), target_scope(account, scope, access=access),
+                          images=images, parallel_paths=parallel_paths(account, scope, access=access))
 
     async def inbound_loop(self, account, *, control: bool = False):
         while True:
@@ -593,8 +540,35 @@ class Bridge:
                     self.active_intake.pop(seq, None)
             await asyncio.sleep(0.25)
 
-    def workspace(self, account_id: str, chat_key: str, task_id: str):
-        directory = session_workspace(self.root, account_id, chat_key)
+    def session_directory(self, session_id: str, account_id: str, chat_key: str) -> Path:
+        """会话的工作目录：优先沿用首次执行时记下的目录（session_workspaces）。
+
+        OpenCode 会话绑定着当时的工作目录。data_root 改过或程序迁移之后，按当前 data_root 重算会得到另一个
+        路径，同一个会话就对不上：有记录且记录可用时沿用记录；没有记录或记录不可用时按当前 data_root 计算，
+        首次执行后由 remember_workspace 记下。
+        """
+        recorded = self.store.workspace_directory(session_id)
+        if recorded is not None and self.usable_workspace(recorded, account_id, chat_key):
+            return recorded
+        return session_workspace(self.root, account_id, chat_key)
+
+    def usable_workspace(self, path: Path, account_id: str, chat_key: str) -> bool:
+        """记录的会话目录须是这个会话自己的目录：形如 <任意根>/conversations/<账号>/<chat_key>，路径上没有
+        符号链接，也不落在桥接私有目录（config、state、logs、run）内；会话目录本身在 conversations 下是正常的。"""
+        if (path.parent.parent.name != "conversations" or path.parent.name != account_id or path.name != chat_key
+                or not path.is_absolute()):
+            return False
+        if any(path == private or path.is_relative_to(private)
+               for private in private_directories(self.root, self.config.home) if private.name != "conversations"):
+            return False
+        for part in (*reversed(path.parents), path):  # 从根逐级到目录本身
+            if part.is_symlink() or (part.exists() and not part.is_dir()):
+                return False
+        return True
+
+    def workspace(self, account_id: str, chat_key: str, task_id: str, *, directory: Path | None = None):
+        """在本任务的会话目录下建产物与临时目录；directory 省略时按当前 data_root 计算会话目录。"""
+        directory = directory if directory is not None else session_workspace(self.root, account_id, chat_key)
         artifacts = directory / "tasks" / task_id / "artifacts"
         temporary = directory / "tasks" / task_id / "tmp"
         for path in (artifacts, temporary):
@@ -604,7 +578,9 @@ class Bridge:
         return directory, artifacts, temporary
 
     def history_permitted(self, account, message, task) -> bool:
-        return all(scope_current(account, message, earlier, self.store) for earlier in self.store.prior_scope(task))
+        access = current_access(account, message, self.store)
+        return all(scope_current(account, message, earlier, self.store, access=access)
+                   for earlier in self.store.prior_scope(task))
 
     def task_scope_permitted(self, account, message, task) -> bool:
         return scope_current(account, message, task, self.store) and self.history_permitted(account, message, task)
@@ -656,8 +632,11 @@ class Bridge:
             self.store.finish(task, "failed", f"{task_id} 的任务记录无效。", notify=False,
                               dispatch_rejection="invalid_payload")
             return
-        decision = stored_decision(task)
-        if decision is None or not dispatch_scope_current(account, message, task, decision, self.store):
+        # 本轮下发的规则取自这一份权限快照；会话准备完成后下面再用新快照复核一次，中途的改动不会漏掉。
+        access = current_access(account, message, self.store)
+        # decision 按现行资源目录读取：历史快照里的 skill-<Skill ID> 对应到现行获准的同一 Skill（见 schedule）。
+        decision = current_decision(account, message, task, self.store, access=access)
+        if decision is None or not dispatch_scope_current(account, message, task, decision, self.store, access=access):
             self.store.finish(task, "failed", f"{task_id} 的授权已变更。", notify=admitted(account, message, self.store),
                               dispatch_rejection="access_denied")
             return
@@ -671,24 +650,24 @@ class Bridge:
                               dispatch_rejection="unregistered")
             return
         chat = self.store.chat(message.chat)
-        directory, artifacts, temporary = self.workspace(account.id, chat["chat_key"], task_id)
-        resources = target_scope(account, decision)
+        directory, artifacts, temporary = self.workspace(
+            account.id, chat["chat_key"], task_id, directory=self.session_directory(session_id, account.id, chat["chat_key"]))
+        resources = target_scope(account, decision, access=access)
         for resource in resources.values():
             path = resource.get("path") or resource.get("workdir")
             if path and Path(path).resolve() != Path(path):
                 raise ValueError("委托资源路径已变更")
-        # 桥接器自己读取风格正文：源配置文件和任一 Bot 的企微 CLI 授权目录都不得内联。
-        style_path = account.default_reply_style_markdown_path
-        forbidden = ((self.config.source_path,) if self.config.source_path is not None else ()) + tuple(
-            path for other in self.config.accounts for path in identity_directories(other))
-        reply_style = await asyncio.to_thread(reply_style_body, style_path, forbidden)
+        # 回复风格每次执行时从状态库热读，管理台保存后从下一条任务生效；Bot 没有选用时用默认口吻。
+        # 风格正文只写进上下文，不改变下面下发的权限。
+        repository = self.store.repository
+        reply_style = repository.reply_style_prompt(account.id) if repository is not None else None
         # 本任务的附件登记命令：生成启动器与票据。会话规则逐字放行这一条命令；上下文只写与它只差任务编号的
         # 命令模板，具体命令和票据都不进每轮消息。
         attach_command = self.attach.issue(task_id, self.attach_manifest(task_id))
         permissions = make_permissions(account, decision, directory, artifacts, temporary,
                                        data_root=self.root, app_home=self.config.home, config_file=self.config.source_path,
-                                       context_file=context_path(directory), reply_style_file=Path(style_path) if style_path else None,
-                                       attach=attach_command)
+                                       context_file=context_path(directory),
+                                       attach=attach_command, access=access)
         images = self.store.image_files(task["seq"]) if message.has_images else []
         if message.has_images and not images:
             self.store.finish(task, "failed", f"{task_id} {IMAGE_READ_ERROR}", detail=IMAGE_READ_ERROR)
@@ -796,6 +775,26 @@ class Bridge:
             self.active_sessions.remove(task["session_id"])
             self.ready.release()
 
+    def refresh_reservation(self, account, task) -> None:
+        """派发抢占前同步刷新一个仍排队任务的路径预约（tasks.parallel_paths）。
+
+        启动时的重算（Store._refresh_queued_schedule）只覆盖重启那一刻：资源在任务排队期间从 parallel
+        收窄到 exclusive 后，旧预约会让两个任务被同时派发。这里只对权限范围仍与获准时一致的任务重算，
+        判定与启动时相同；范围已变的任务保留原预约，派发时照旧按“授权已变更”收尾。
+        """
+        message = stored_message(task)
+        if message is None:
+            return
+        access = current_access(account, message, self.store)
+        decision = current_decision(account, message, task, self.store, access=access)
+        if decision is None or not dispatch_scope_current(account, message, task, decision, self.store, access=access):
+            return
+        paths = json.dumps(parallel_paths(account, decision, access=access), ensure_ascii=False)
+        if paths != task["parallel_paths"]:
+            with self.store.db:
+                self.store.db.execute("UPDATE tasks SET parallel_paths=? WHERE id=? AND state='queued'",
+                                      (paths, task["id"]))
+
     async def execution_loop(self, workers: asyncio.TaskGroup):
         while True:
             for account in self.config.accounts:
@@ -812,6 +811,9 @@ class Bridge:
                             or self.recover_after.get(task["id"], 0) > time.monotonic()):
                         continue
                     if not recovering:
+                        # 资源的并发策略可能在排队期间改过：抢占前按当前权限同步刷新这份预约，再用刷新后的
+                        # 预约判断冲突；正在执行的任务保留各自的预约。
+                        self.refresh_reservation(account, task)
                         # Earlier claims in the same pass may have reserved the same write directory.
                         if not self.store.runnable(account.id, task["id"]):
                             continue

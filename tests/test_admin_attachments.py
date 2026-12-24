@@ -10,15 +10,14 @@ from contextlib import closing
 from urllib.parse import unquote
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
 from bridge import admin
 from bridge import attachments as staged
 from bridge.admin_attachments import ATTACHMENT_FIELDS
 from bridge.admin_records import Records
-from bridge.config import AdminConfig
 from bridge.main import state_directory
 from bridge.store import Store
+import support
 
 
 TOKEN = {"Authorization": "Bearer fixture-token"}
@@ -78,14 +77,9 @@ def update(home, statement, args=()):
 @pytest.fixture
 def seeded(tmp_path):
     home = tmp_path.resolve()
-    manager = admin.Manager(home)
-    manager.path.write_text(json.dumps({"accounts": [{
-        "id": "wecom-a", "bot_id": "fixture-bot", "secret": "fixture-secret", "enabled": True,
-        "access": {"roles": {"chat": {"resources": []}}, "default_role": "chat"},
-        "group_names": {"group-1": "项目群"},
-    }]}), encoding="utf-8")
+    manager = support.manager_for(home)
+    support.seed(manager.repository(), group_names={"group-1": "项目群"})
     with closing(Store(state_directory(home) / "bridge.sqlite")) as store, store.db:
-        add_account(store, "wecom-a")
         add_chat(store, "wecom-a", "single", "user-1", "ses-single")
         add_chat(store, "wecom-a", "group", "group-1", "ses-group")
         store.db.execute("INSERT INTO im_users VALUES (?,?,?,?,?,?,?,?)",
@@ -111,7 +105,7 @@ def seeded(tmp_path):
 
 
 def client(home, manager):
-    return TestClient(TestServer(admin.application(manager, "fixture-token", AdminConfig())))
+    return support.client(manager)
 
 
 def test_attachment_routes_require_auth_and_report_invalid_input(tmp_path):

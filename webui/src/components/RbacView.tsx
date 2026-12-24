@@ -40,7 +40,8 @@ function isAccessShape(value: Record<string, unknown>): boolean {
   return ['resources', 'roles', 'default_role', 'direct_roles', 'group_roles'].some((key) => key in value);
 }
 
-function resourceRule(kind: string, raw: Record<string, unknown>): ReactNode {
+/** Typed one-line rule of a resource (path / tool / skill / mcp); shared with the resource management page. */
+export function resourceRule(kind: string, raw: Record<string, unknown>): ReactNode {
   switch (kind) {
     case 'path': {
       const modes = readStrings(raw.modes);

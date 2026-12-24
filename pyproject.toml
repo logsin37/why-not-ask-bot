@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "why-not-ask-bot"
-version = "0.5.1"
+version = "1.0.0"
 description = "何不问智械 Why Not Ask Bot (wnab): a workstation bot bridge from WeCom to OpenCode V2"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=51,<52",
     "httpx>=0.27,<1",
     "Pillow>=13.0.0,<14",
     "pydantic>=2.8,<3",

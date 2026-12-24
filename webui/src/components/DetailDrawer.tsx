@@ -8,6 +8,11 @@ export interface DetailDrawerProps {
   onClose: () => void;
   title: ReactNode;
   extra?: ReactNode;
+  /**
+   * Line above the content. Omitted: the read-only notice. A drawer that also edits something
+   * passes the sentence saying what can be changed; `null` shows no notice.
+   */
+  notice?: ReactNode;
   children?: ReactNode;
 }
 
@@ -15,10 +20,14 @@ export interface DetailDrawerProps {
  * Read-only detail drawer. Content is destroyed after closing so the next record starts fresh,
  * while the last record stays visible during the close animation.
  */
-export function DetailDrawer({ open, onClose, title, extra, children }: DetailDrawerProps) {
+export function DetailDrawer({ open, onClose, title, extra, notice, children }: DetailDrawerProps) {
   return (
     <Drawer open={open} onClose={onClose} size={760} title={title} extra={extra} destroyOnHidden>
-      <Alert type="info" showIcon message="只读视图" description="管理台只展示后台数据，不会修改配置或运行状态。" style={{ marginBottom: 16 }} />
+      {notice === undefined ? (
+        <Alert type="info" showIcon message="只读视图" description="管理台只展示后台数据，不会修改配置或运行状态。" style={{ marginBottom: 16 }} />
+      ) : notice ? (
+        <Alert type="info" showIcon message={notice} style={{ marginBottom: 16 }} />
+      ) : null}
       {children}
     </Drawer>
   );
